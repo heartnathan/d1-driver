@@ -102,6 +102,14 @@ button { font: inherit; color: inherit; }
   display: flex; align-items: center; justify-content: space-between; gap: 14px;
   padding: 14px 22px 10px;
 }
+.crumb-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.up-btn {
+  flex: none; width: 32px; height: 32px; display: grid; place-items: center;
+  border: 0; border-radius: 9px; background: var(--panel); color: var(--text); cursor: pointer;
+}
+.up-btn svg { width: 18px; height: 18px; stroke: currentColor; stroke-width: 2.2; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+.up-btn:hover:not(:disabled) { filter: brightness(1.25); }
+.up-btn:disabled { opacity: .35; cursor: default; }
 .crumbs { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; min-width: 0; font-size: 16px; font-weight: 600; }
 .crumbs a { color: var(--muted); text-decoration: none; padding: 4px 7px; border-radius: 8px; white-space: nowrap; }
 .crumbs a:hover { color: var(--text); background: var(--panel); }

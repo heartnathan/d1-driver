@@ -137,12 +137,10 @@ function render() {
     $('#grid').style.display = '';
     $('#list-wrap').hidden = true;
     $('#grid').innerHTML = items.map(tileHtml).join('');
-    bindTileEvents($('#grid'));
   } else {
     $('#grid').style.display = 'none';
     $('#list-wrap').hidden = false;
     $('#list-body').innerHTML = items.map(rowHtml).join('');
-    bindTileEvents($('#list-body'));
   }
   updateBulkbar();
   $('#btn-view').innerHTML = state.view === 'grid'
@@ -190,9 +188,12 @@ function renderCrumbs() {
     html += `<span class="sep">›</span><a href="#" data-crumb="${escAttr(acc)}">${escHtml(p)}</a>`;
   }
   $('#breadcrumbs').innerHTML = html || `<span class="here">Home</span>`;
+  const up = $('#btn-up');
+  if (up) up.disabled = state.path === '/';
 }
 
-async function load(path) {
+// `push` adds a browser-history entry so Back / Forward / swipe-back walk the folders.
+async function load(path, { push = true } = {}) {
   $('#skeleton').hidden = false;
   $('#empty').hidden = true;
   $('#skeleton').innerHTML = Array.from({ length: 8 }, () => '<div class="skeleton-tile"></div>').join('');
@@ -204,7 +205,9 @@ async function load(path) {
     state.items = data.items;
     state.sel.clear();
     state.loadedPath = state.path;
-    history.replaceState(null, '', '#' + encodeURIComponent(state.path));
+    const hash = '#' + encodeURIComponent(state.path);
+    if (push && location.hash !== hash) history.pushState({ path: state.path }, '', hash);
+    else history.replaceState({ path: state.path }, '', hash);
     render();
   } catch (e) {
     if (e.message !== '401') toast(e.message, 'err');
@@ -639,6 +642,17 @@ function bindTileEvents(root) {
   });
 }
 
+// Bound once: render() replaces the children, so per-render binding stacked a new
+// listener on every navigation (each click then fired N times, and select toggled N times).
+bindTileEvents($('#grid'));
+bindTileEvents($('#list-body'));
+
+$('#btn-up').onclick = () => { if (state.path !== '/') load(parentOf(state.path)); };
+window.addEventListener('popstate', () => {
+  const p = decodeURIComponent(location.hash.replace(/^#/, ''));
+  load(p.startsWith('/') ? p : '/', { push: false });
+});
+
 document.addEventListener('click', (e) => {
   if (!e.target.closest('#ctxmenu')) hideCtxMenu();
 });
@@ -691,7 +705,7 @@ document.addEventListener('keydown', (e) => {
   if (e.target.matches('input, textarea, select')) return;
   if ($('.modal-back')) return;
   if (e.key === 'Escape') { state.sel.clear(); refreshSelection(); hideCtxMenu(); }
-  if ((e.key === 'Backspace') && state.path !== '/') load(parentOf(state.path));
+  if ((e.key === 'Backspace' || (e.altKey && e.key === 'ArrowUp')) && state.path !== '/') load(parentOf(state.path));
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
     e.preventDefault();
     state.sel = new Set(state.filtered.map((i) => i.path));
@@ -723,6 +737,6 @@ window.addEventListener('drop', (e) => {
 (function boot() {
   $('#dav-url').textContent = location.origin + '/dav/';
   const hash = decodeURIComponent(location.hash.replace(/^#/, ''));
-  load(hash.startsWith('/') ? hash : '/');
+  load(hash.startsWith('/') ? hash : '/', { push: false });
   refreshUsage();
 })();

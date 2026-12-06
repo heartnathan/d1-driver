@@ -56,7 +56,12 @@
   <!-- ── Main ────────────────────────────────────────────────── -->
   <main class="main">
     <header class="topbar">
-      <nav id="breadcrumbs" class="crumbs" aria-label="Breadcrumb"></nav>
+      <div class="crumb-row">
+        <button id="btn-up" class="icon-btn up-btn" title="Up one level (Backspace)" aria-label="Up one level" disabled>
+          <svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>
+        </button>
+        <nav id="breadcrumbs" class="crumbs" aria-label="Breadcrumb"></nav>
+      </div>
       <div class="top-actions">
         <div class="search-wrap">
           <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.5-4.5"/></svg>
