@@ -13,9 +13,18 @@ const READ_PAGE = 4;                  // chunk rows per SELECT when reading (4 �
 export const CHUNKS_PER_PIECE = 8;
 export const PIECE_MAX = CHUNKS_PER_PIECE * CHUNK_SIZE; // 4 MiB
 
-// Max file size. Pages Functions (free) have 128 MB memory and downloads are
-// assembled in memory, so keep this well below that.
+// Default max file size for D1-stored files (override with env MAX_FILE_MB).
+// Downloads stream chunk by chunk now, but uploads/D1 storage still argue for
+// keeping files modest: every MiB is two D1 rows.
 export const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50 MiB
+const MAX_FILE_MB_CAP = 2048;
+
+export function maxFileSize(env) {
+  const mb = Number(env && env.MAX_FILE_MB);
+  if (!Number.isFinite(mb) || mb <= 0) return MAX_FILE_SIZE;
+  return Math.floor(Math.min(mb, MAX_FILE_MB_CAP) * 1024 * 1024);
+}
+export const fmtMB = (bytes) => `${Math.round(bytes / 1024 / 1024)} MB`;
 
 // Rows being written by writeFile/copy live under this (never-listed) parent
 // until they are swapped into place atomically.
@@ -225,13 +234,16 @@ export async function finishFile(db, id, expectedSize) {
   return agg.bytes;
 }
 
-// One-shot write of a whole file from a single buffer.
+// Whole-file write from a buffer or a ReadableStream.
 // The new content is staged under a hidden parent, verified, and then swapped in
 // with the old file removal inside one batch (transaction), so a failure midway
-// never leaves a half-written or missing file.
-export async function writeFile(db, path, bytes, mime) {
+// never leaves a half-written or missing file. Streams are consumed in 512 KiB
+// rows, so a stream never has to fit in memory.
+export async function writeFile(db, path, body, mime, { maxSize = MAX_FILE_SIZE } = {}) {
   path = assertChildPath(path);
-  if (bytes.byteLength > MAX_FILE_SIZE) throw new StoreError('File too large (max 50 MB)', 413);
+  const declared = body instanceof ReadableStream ? null
+    : (body && body.byteLength !== undefined ? body.byteLength : 0);
+  if (declared !== null && declared > maxSize) throw new StoreError(`File too large (max ${fmtMB(maxSize)})`, 413);
   await mustBeFolder(db, parentOf(path));
   const prev = await getNode(db, path);
   if (prev && prev.is_folder) throw new StoreError('A folder exists at that path', 409);
@@ -248,15 +260,21 @@ export async function writeFile(db, path, bytes, mime) {
   const r = await db.prepare(
     'INSERT INTO nodes (path, parent_path, name, is_folder, size, mime, created_at, updated_at) ' +
     'VALUES (?, ?, ?, 0, ?, ?, ?, ?) RETURNING id'
-  ).bind(stagePath, STAGE, baseName(path), bytes.byteLength, mime || guessMime(path),
+  ).bind(stagePath, STAGE, baseName(path), declared || 0, mime || guessMime(path),
          (prev && prev.created_at) || t, t).first();
   const id = r.id;
+  let written = 0;
   try {
-    await insertChunks(db, id, bytes);
+    if (body instanceof ReadableStream) written = await insertStream(db, id, body, maxSize);
+    else {
+      const bytes = body instanceof Uint8Array ? body : new Uint8Array(body || new ArrayBuffer(0));
+      await insertChunks(db, id, bytes);
+      written = bytes.byteLength;
+    }
     const agg = await db.prepare(
       'SELECT COALESCE(SUM(LENGTH(data)),0) AS bytes FROM chunks WHERE node_id = ?'
     ).bind(id).first();
-    if (agg.bytes !== bytes.byteLength) throw new StoreError('Write verification failed', 500);
+    if (agg.bytes !== written) throw new StoreError('Write verification failed', 500);
   } catch (e) {
     try { await dropChunks(db, id); await deleteRow(db, id); } catch { /* best effort */ }
     throw e;
@@ -266,10 +284,47 @@ export async function writeFile(db, path, bytes, mime) {
     stmts.push(db.prepare('DELETE FROM chunks WHERE node_id = ?').bind(prev.id));
     stmts.push(db.prepare('DELETE FROM nodes WHERE id = ?').bind(prev.id));
   }
-  stmts.push(db.prepare('UPDATE nodes SET path = ?, parent_path = ?, name = ?, updated_at = ? WHERE id = ?')
-    .bind(path, normPath(parentOf(path)), baseName(path), now(), id));
+  const t2 = now();
+  stmts.push(db.prepare('UPDATE nodes SET path = ?, parent_path = ?, name = ?, size = ?, updated_at = ? WHERE id = ?')
+    .bind(path, normPath(parentOf(path)), baseName(path), written, t2, id));
   await db.batch(stmts);
-  return id;
+  return { id, size: written, updated_at: t2 };
+}
+
+// Consume a stream into CHUNK_SIZE rows (8 rows per batch).
+async function insertStream(db, nodeId, stream, maxSize) {
+  const reader = stream.getReader();
+  let buf = new Uint8Array(CHUNK_SIZE);
+  let fill = 0, seq = 0, total = 0;
+  let batch = [];
+  const flushRow = () => {
+    batch.push(db.prepare('INSERT INTO chunks (node_id, seq, data) VALUES (?, ?, ?)')
+      .bind(nodeId, seq++, buf.slice(0, fill)));
+    fill = 0;
+  };
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    let v = value instanceof Uint8Array ? value : new Uint8Array(value);
+    total += v.byteLength;
+    if (total > maxSize) {
+      reader.cancel().catch(() => {});
+      throw new StoreError(`File too large (max ${fmtMB(maxSize)})`, 413);
+    }
+    while (v.byteLength) {
+      const n = Math.min(CHUNK_SIZE - fill, v.byteLength);
+      buf.set(v.subarray(0, n), fill);
+      fill += n;
+      v = v.subarray(n);
+      if (fill === CHUNK_SIZE) {
+        flushRow();
+        if (batch.length >= INSERT_BATCH) { await db.batch(batch); batch = []; }
+      }
+    }
+  }
+  if (fill) flushRow();
+  if (batch.length) await db.batch(batch);
+  return total;
 }
 
 // ── File read ───────────────────────────────────────────────────────────────
@@ -301,6 +356,72 @@ export async function readFile(db, path) {
   }
   if (o !== out.length) out = out.subarray(0, o);
   return { node, bytes: out };
+}
+
+// ── Streaming / ranged read ─────────────────────────────────────────────────
+// Chunk layout per file version, cached per isolate. A "uniform" file has
+// seq 0..n-1, every row CHUNK_SIZE except the last, so the chunk holding byte
+// `offset` is simply floor(offset / CHUNK_SIZE). Anything else (e.g. files
+// uploaded in small out-of-band pieces) falls back to the measured offsets.
+const layoutCache = new Map();
+async function chunkLayout(db, node) {
+  const key = `${node.id}:${node.updated_at}:${node.size}`;
+  const hit = layoutCache.get(key);
+  if (hit) return hit;
+  const r = await db.prepare(
+    'SELECT seq, LENGTH(data) AS len FROM chunks WHERE node_id = ? ORDER BY seq'
+  ).bind(node.id).all();
+  const rows = r.results;
+  const last = rows.length - 1;
+  const uniform = rows.every((row, i) => row.seq === i &&
+    (i === last ? row.len > 0 && row.len <= CHUNK_SIZE : row.len === CHUNK_SIZE));
+  let off = 0;
+  const map = rows.map((row) => { const e = { seq: row.seq, off, len: row.len }; off += row.len; return e; });
+  const layout = { uniform, map, total: off };
+  if (layoutCache.size > 200) layoutCache.clear();
+  layoutCache.set(key, layout);
+  return layout;
+}
+
+// Returns a ReadableStream of bytes [start, end] (inclusive) of a D1 file,
+// fetching READ_PAGE chunk rows per query.
+export async function openRange(db, node, start, end) {
+  const layout = await chunkLayout(db, node);
+  end = Math.min(end, layout.total - 1);
+  if (end < start) return new ReadableStream({ start(c) { c.close(); } });
+  let idx;
+  if (layout.uniform) idx = Math.floor(start / CHUNK_SIZE);
+  else {
+    idx = layout.map.findIndex((e) => start >= e.off && start < e.off + e.len);
+    if (idx < 0) throw new StoreError('Range outside file', 416);
+  }
+  let pos = layout.map[idx].off;   // file offset of the next row we will receive
+  let nextSeq = layout.map[idx].seq;
+  let i = idx;
+  return new ReadableStream({
+    async pull(ctrl) {
+      if (pos > end) { ctrl.close(); return; }
+      const page = await db.prepare(
+        'SELECT seq, data FROM chunks WHERE node_id = ? AND seq >= ? ORDER BY seq LIMIT ?'
+      ).bind(node.id, nextSeq, READ_PAGE).all();
+      if (!page.results.length) { ctrl.error(new StoreError('File data missing', 500)); return; }
+      for (const row of page.results) {
+        const exp = layout.map[i];
+        const data = new Uint8Array(row.data);
+        if (!exp || exp.seq !== row.seq || exp.len !== data.byteLength) {
+          ctrl.error(new StoreError('File changed while reading', 409));
+          return;
+        }
+        const from = Math.max(0, start - pos);
+        const to = Math.min(data.byteLength, end - pos + 1);
+        if (to > from) ctrl.enqueue(data.subarray(from, to));
+        pos += data.byteLength;
+        nextSeq = row.seq + 1;
+        i++;
+        if (pos > end) { ctrl.close(); return; }
+      }
+    },
+  });
 }
 
 // ── Delete / Move / Copy (recursive) ────────────────────────────────────────
