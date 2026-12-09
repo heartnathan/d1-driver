@@ -1,7 +1,10 @@
 #!/bin/sh
-# End-to-end smoke test for D1 Drive (local dev server on :8788)
+# End-to-end smoke test for D1 Drive (local dev server on :8788, fresh local DB,
+# no AUTH_* vars, APP_SECRET set in .dev.vars for the mount checks).
 set -u
-B=http://127.0.0.1:8788
+B=${B:-http://127.0.0.1:8788}
+J='content-type: application/json'
+jget() { python3 -c "import sys,json; d=json.load(sys.stdin); print($1)" 2>/dev/null; }
 PASS=0; FAIL=0
 check() { # name expected actual
   if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "PASS: $1";
@@ -47,6 +50,12 @@ check "upload-finish" 200 "$C"
 curl -s "$B/api/download?path=%2Fphotos%2Fbig-test.bin" -o /tmp/dl.bin
 if cmp -s /tmp/test.bin /tmp/dl.bin; then check "download matches original" same same; else check "download matches original" same different; fi
 
+# 4a. Range on a file stored in non-uniform 512 KiB pieces (fallback chunk map)
+U="$B/api/download?path=%2Fphotos%2Fbig-test.bin"
+curl -s -H "Range: bytes=524000-1600000" "$U" -o /tmp/r.bin
+tail -c +524001 /tmp/test.bin | head -c 1076001 > /tmp/r.exp
+cmp -s /tmp/r.bin /tmp/r.exp && check "range (non-uniform layout) bytes" same same || check "range (non-uniform layout) bytes" same different
+
 # 4b. real browser path: 4 MiB pieces (5 MiB file = 4 MiB + 1 MiB), out of order
 head -c 5242880 /dev/urandom > /tmp/test5.bin
 INIT=$(curl -s -X POST "$B/api/upload-init" -H 'content-type: application/json' \
@@ -62,6 +71,28 @@ C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/api/upload-finish" -H 'co
 check "4MiB-piece finish" 200 "$C"
 curl -s "$B/api/download?path=%2Fphotos%2Ffive.bin" -o /tmp/dl5.bin
 if cmp -s /tmp/test5.bin /tmp/dl5.bin; then check "4MiB-piece download matches" same same; else check "4MiB-piece download matches" same different; fi
+# Range / conditional requests on a uniform-layout file
+U5="$B/api/download?path=%2Fphotos%2Ffive.bin"
+C=$(curl -s -o /tmp/r.bin -w "%{http_code}" -H "Range: bytes=4194000-4195000" "$U5")
+check "range -> 206" 206 "$C"
+tail -c +4194001 /tmp/test5.bin | head -c 1001 > /tmp/r.exp
+cmp -s /tmp/r.bin /tmp/r.exp && check "range (uniform layout) bytes" same same || check "range (uniform layout) bytes" same different
+CR=$(curl -s -D - -o /dev/null -H "Range: bytes=-100" "$U5" | tr -d '\r' | grep -i '^content-range' | cut -d' ' -f2-)
+check "suffix range content-range" "bytes 5242780-5242879/5242880" "$CR"
+C=$(curl -s -o /dev/null -w "%{http_code}" -H "Range: bytes=6000000-" "$U5")
+check "unsatisfiable range -> 416" 416 "$C"
+ET=$(curl -s -I "$U5" | tr -d '\r' | grep -i '^etag' | cut -d' ' -f2)
+C=$(curl -s -o /dev/null -w "%{http_code}" -H "If-None-Match: $ET" "$U5")
+check "If-None-Match -> 304" 304 "$C"
+C=$(curl -s -o /dev/null -w "%{http_code}" -H "Range: bytes=0-9" -H 'If-Range: "stale"' "$U5")
+check "If-Range mismatch -> 200 full" 200 "$C"
+C=$(curl -s -o /dev/null -w "%{http_code}" -H "Range: bytes=0-9" -H "If-Range: $ET" "$U5")
+check "If-Range match -> 206" 206 "$C"
+C=$(curl -s -o /dev/null -w "%{http_code}" -H "Range: bytes=100-199" "$B/dav/photos/five.bin")
+check "WebDAV GET range -> 206" 206 "$C"
+AR=$(curl -s -I "$B/dav/photos/five.bin" | tr -d '\r' | grep -i '^accept-ranges' | cut -d' ' -f2)
+check "WebDAV accept-ranges" bytes "$AR"
+
 C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/api/delete" -H 'content-type: application/json' -d '{"path":"/photos/five.bin"}')
 check "cleanup five.bin" 200 "$C"
 
@@ -146,6 +177,125 @@ echo "$P" | grep -q '<D:getcontentlength>3145728</D:getcontentlength>' && check 
 # 17. HEAD request
 H=$(curl -s -I "$B/api/download?path=%2Fphotos%2Fbig-test.bin" | tr -d '\r' | grep -i "^content-length" | awk '{print $2}')
 check "HEAD content-length" 3145728 "$H"
+
+# 18. config endpoint
+M=$(curl -s "$B/api/config" | jget "d['maxFileMB']")
+check "config maxFileMB" 50 "$M"
+
+# 19. online editor write + optimistic concurrency
+C=$(curl -s -o /dev/null -w "%{http_code}" -X PUT "$B/api/write?path=%2Fdocs%2Fedit.md&create=1" --data-binary '# one')
+check "write create" 200 "$C"
+C=$(curl -s -o /dev/null -w "%{http_code}" -X PUT "$B/api/write?path=%2Fdocs%2Fedit.md&create=1" --data-binary 'x')
+check "write create existing -> 409" 409 "$C"
+UPD=$(curl -s "$B/api/stat?path=%2Fdocs%2Fedit.md" | jget "d['updated_at']")
+C=$(curl -s -o /dev/null -w "%{http_code}" -X PUT "$B/api/write?path=%2Fdocs%2Fedit.md&expected=$UPD" --data-binary '# two')
+check "write with current version" 200 "$C"
+C=$(curl -s -o /dev/null -w "%{http_code}" -X PUT "$B/api/write?path=%2Fdocs%2Fedit.md&expected=$UPD" --data-binary '# stale')
+check "write with stale version -> 409" 409 "$C"
+check "write content" "# two" "$(curl -s "$B/api/download?path=%2Fdocs%2Fedit.md")"
+MIME=$(curl -s "$B/api/stat?path=%2Fdocs%2Fedit.md" | jget "d['mime']")
+check "write keeps text mime" "text/markdown" "$MIME"
+C=$(head -c 6000000 /dev/zero | curl -s -o /dev/null -w "%{http_code}" -X PUT "$B/api/write?path=%2Fdocs%2Fbig.txt" --data-binary @-)
+check "write > 5 MB -> 413" 413 "$C"
+
+# 20. share links
+S=$(curl -s -X POST "$B/api/shares" -H "$J" -d '{"path":"/docs/edit.md","expires_in":3600}')
+TK=$(echo "$S" | jget "d['share']['token']")
+check "share token length >= 22" 1 "$(test ${#TK} -ge 22 && echo 1 || echo 0)"
+C=$(curl -s -o /tmp/page.html -w "%{http_code}" "$B/s/$TK")
+check "public share page" 200 "$C"
+grep -q 'edit.md' /tmp/page.html && check "share page shows name" ok ok || check "share page shows name" ok missing
+check "direct link content" "# two" "$(curl -s "$B/d/$TK/edit.md")"
+C=$(curl -s -o /dev/null -w "%{http_code}" -H "Range: bytes=2-4" "$B/d/$TK")
+check "direct link range -> 206" 206 "$C"
+C=$(curl -s -o /dev/null -w "%{http_code}" "$B/d/$TK/other-name.md")
+check "direct link wrong name -> 404" 404 "$C"
+C=$(curl -s -o /dev/null -w "%{http_code}" "$B/s/AAAAAAAAAAAAAAAAAAAAAAAA")
+check "unknown share -> 404" 404 "$C"
+DL=$(curl -s "$B/api/shares?path=%2Fdocs%2Fedit.md" | jget "d['shares'][0]['downloads']")
+check "range requests not counted (1 download)" 1 "$DL"
+# folder share with password + max downloads
+S=$(curl -s -X POST "$B/api/shares" -H "$J" -d '{"path":"/docs","password":"s3cret","max_downloads":3}')
+FT=$(echo "$S" | jget "d['share']['token']")
+C=$(curl -s -o /dev/null -w "%{http_code}" "$B/s/$FT")
+check "password share page -> 401 form" 401 "$C"
+C=$(curl -s -o /dev/null -w "%{http_code}" "$B/d/$FT/edit.md")
+check "password direct w/o pwd -> 401" 401 "$C"
+C=$(curl -s -o /dev/null -w "%{http_code}" "$B/d/$FT/edit.md?pwd=wrong")
+check "password direct wrong pwd -> 401" 401 "$C"
+check "password direct ?pwd" "# two" "$(curl -s "$B/d/$FT/edit.md?pwd=s3cret")"
+C=$(curl -s -c /tmp/cj.txt -o /dev/null -w "%{http_code}" -X POST -d pwd=s3cret "$B/s/$FT")
+check "password form -> 303 + cookie" 303 "$C"
+grep -q 'd1s_' /tmp/cj.txt && check "share cookie set (HttpOnly)" ok ok || check "share cookie set (HttpOnly)" ok missing
+C=$(curl -s -b /tmp/cj.txt -o /tmp/page.html -w "%{http_code}" "$B/s/$FT")
+check "folder page with cookie" 200 "$C"
+grep -q 'edit.md' /tmp/page.html && check "folder page lists files" ok ok || check "folder page lists files" ok missing
+check "folder direct with cookie" "# two" "$(curl -s -b /tmp/cj.txt "$B/d/$FT/edit.md")"
+# (URL parsers may resolve %2E%2E as "..": either way the request must stay inside the share)
+C=$(curl -s -b /tmp/cj.txt -o /dev/null -w "%{http_code}" --path-as-is "$B/d/$FT/%2E%2E/photos/big-test.bin")
+check "traversal (%2E%2E) blocked" blocked "$(case $C in 400|403|404) echo blocked;; *) echo "served:$C";; esac)"
+C=$(curl -s -b /tmp/cj.txt -o /dev/null -w "%{http_code}" --path-as-is "$B/d/$FT/notes/../../photos/big-test.bin")
+check "traversal (../) blocked" blocked "$(case $C in 400|403|404) echo blocked;; *) echo "served:$C";; esac)"
+C=$(curl -s -b /tmp/cj.txt -o /dev/null -w "%{http_code}" --path-as-is "$B/d/$FT/notes%2F..%2F..%2Fphotos%2Fbig-test.bin")
+check "traversal (encoded slash) blocked" 400 "$C"
+C=$(curl -s -b /tmp/cj.txt -o /dev/null -w "%{http_code}" "$B/d/$FT/edit.md")
+check "3rd download allowed" 200 "$C"
+C=$(curl -s -b /tmp/cj.txt -o /dev/null -w "%{http_code}" "$B/d/$FT/edit.md")
+check "max downloads -> 410" 410 "$C"
+# expiry
+S=$(curl -s -X POST "$B/api/shares" -H "$J" -d '{"path":"/docs/edit.md","expires_in":1}')
+ET2=$(echo "$S" | jget "d['share']['token']")
+sleep 2
+C=$(curl -s -o /dev/null -w "%{http_code}" "$B/d/$ET2")
+check "expired share -> 410" 410 "$C"
+# move keeps share pointing at the file
+C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/api/move" -H "$J" -d '{"from":"/docs/edit.md","to":"/docs/edited.md"}')
+check "move shared file" 200 "$C"
+check "share follows move" "# two" "$(curl -s "$B/d/$TK")"
+# revoke
+C=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE "$B/api/shares/$TK")
+check "revoke share" 200 "$C"
+C=$(curl -s -o /dev/null -w "%{http_code}" "$B/d/$TK")
+check "revoked share -> 404" 404 "$C"
+for t in $FT $ET2; do curl -s -o /dev/null -X DELETE "$B/api/shares/$t"; done
+curl -s -o /dev/null -X POST "$B/api/delete" -H "$J" -d '{"path":"/docs/edited.md"}'
+
+# 21. mounts CRUD + encryption (config only; no remote server needed)
+EN=$(curl -s "$B/api/mounts" | jget "d['enabled']")
+check "mounts enabled (APP_SECRET set)" True "$EN"
+R=$(curl -s -X POST "$B/api/mounts" -H "$J" -d '{"path":"/smoke-mount","type":"webdav","config":{"url":"http://127.0.0.1:9/dav/","username":"bob","password":"Pl41nT3xt-S3cr3t"}}')
+MID=$(echo "$R" | jget "d['id']")
+check "create mount" 1 "$(test -n "$MID" && echo 1 || echo 0)"
+C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/api/mounts" -H "$J" -d '{"path":"/docs","type":"webdav","config":{"url":"http://x/"}}')
+check "mount over existing folder -> 409" 409 "$C"
+C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/api/mounts" -H "$J" -d '{"path":"/nope/m","type":"webdav","config":{"url":"http://x/"}}')
+check "mount with missing parent -> 409" 409 "$C"
+L=$(curl -s "$B/api/mounts")
+echo "$L" | grep -q 'Pl41nT3xt' && check "secret not returned by API" ok leaked || check "secret not returned by API" ok ok
+PS=$(echo "$L" | jget "[m for m in d['mounts'] if m['id']=='$MID'][0]['config']['passwordSet']")
+check "secret masked as passwordSet" True "$PS"
+DBF=$(ls .wrangler/state/v3/d1/miniflare-D1DatabaseObject/*.sqlite 2>/dev/null | head -1)
+if [ -n "$DBF" ]; then
+  ENC=$(python3 -c "import sqlite3,sys; c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True); print(c.execute('select config_enc from mounts where id=?',(sys.argv[2],)).fetchone()[0])" "$DBF" "$MID")
+  echo "$ENC" | grep -q 'Pl41nT3xt\|bob\|127.0.0.1' && check "config_enc has no plaintext" ok leaked || check "config_enc has no plaintext" ok ok
+  check "config_enc stored" 1 "$(test ${#ENC} -gt 40 && echo 1 || echo 0)"
+else
+  check "config_enc has no plaintext (local sqlite not found)" ok skipped
+fi
+L=$(curl -s "$B/api/list?path=/")
+echo "$L" | grep -q '"mount":{' && check "mount listed as folder with badge" ok ok || check "mount listed as folder with badge" ok missing
+C=$(curl -s -o /dev/null -w "%{http_code}" -X PUT "$B/api/mounts/$MID" -H "$J" -d '{"name":"Renamed","config":{"url":"http://127.0.0.1:9/dav2/","username":"bob","password":""}}')
+check "update mount (blank secret keeps old)" 200 "$C"
+if [ -n "$DBF" ]; then
+  KEPT=$(curl -s "$B/api/mounts" | jget "[m for m in d['mounts'] if m['id']=='$MID'][0]['config']['passwordSet']")
+  check "old secret kept" True "$KEPT"
+fi
+C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/api/delete" -H "$J" -d '{"path":"/smoke-mount"}')
+check "deleting a mount folder in file view refused" 400 "$C"
+C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/api/mounts/test" -H "$J" -d "{\"id\":\"$MID\"}")
+check "test unreachable mount -> 502" 502 "$C"
+C=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE "$B/api/mounts/$MID")
+check "delete mount" 200 "$C"
 
 echo ""
 echo "RESULT: $PASS passed, $FAIL failed"
