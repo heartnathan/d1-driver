@@ -1,4 +1,6 @@
 // Pages Functions middleware — enforces optional Basic auth on API + WebDAV.
+// Public share links (/d/<token>/<name>) are intentionally NOT guarded:
+// they do their own token / password / expiry checks in lib/shares.js.
 import { authEnabled, checkAuth, unauthorized } from './lib/auth.js';
 
 export async function onRequest(context) {

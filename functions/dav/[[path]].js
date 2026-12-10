@@ -14,8 +14,12 @@
 //   COPY      → deep copy   (Overwrite: T/F honored)
 //
 // Mount URL: https://<your-pages-domain>/dav/
+// Everything goes through the VFS, so mounted S3/WebDAV storage appears as
+// ordinary folders here too. GET supports Range / If-None-Match / If-Range.
 // ─────────────────────────────────────────────────────────────────────────────
 import * as store from '../lib/store.js';
+import * as vfs from '../lib/vfs.js';
+import { serveEntry, etagFor } from '../lib/http.js';
 import { authEnabled } from '../lib/auth.js';
 
 const BASE = '/dav';
@@ -39,9 +43,11 @@ function safeEnc(seg) {
 function hrefFor(node) {
   const segs = String(node.path).split('/').filter(Boolean);
   let h = BASE + (segs.length ? '/' + segs.map(safeEnc).join('/') : '');
-  if (node.is_folder && !h.endsWith('/')) h += '/';
+  if (isFolder(node) && !h.endsWith('/')) h += '/';
   return h;
 }
+
+const isFolder = (n) => n.type === 'folder' || (n.type === undefined && !!n.is_folder);
 
 const xmlEsc = (s) =>
   String(s).replace(/[&<>"']/g, (c) =>
@@ -60,19 +66,19 @@ const LOCK_PROPS =
 
 function propfindXml(hrefBase, node) {
   void hrefBase;
-  const isFolder = !!node.is_folder;
+  const folder = isFolder(node);
   const href = hrefFor(node);
   const parts = [];
   parts.push(`<D:href>${xmlEsc(href)}</D:href>`);
   parts.push('<D:propstat><D:prop>');
-  parts.push(isFolder
+  parts.push(folder
     ? '<D:resourcetype><D:collection/></D:resourcetype>'
     : '<D:resourcetype/>');
   parts.push(`<D:displayname>${xmlEsc(node.name || 'root')}</D:displayname>`);
-  if (!isFolder) {
+  if (!folder) {
     parts.push(`<D:getcontentlength>${node.size}</D:getcontentlength>`);
     parts.push(`<D:getcontenttype>${xmlEsc(node.mime || 'application/octet-stream')}</D:getcontenttype>`);
-    parts.push(`<D:getetag>"${node.size}-${node.updated_at}"</D:getetag>`);
+    parts.push(`<D:getetag>${xmlEsc(etagFor(node))}</D:getetag>`);
   }
   parts.push(`<D:getlastmodified>${httpDate(node.updated_at)}</D:getlastmodified>`);
   parts.push(`<D:creationdate>${isoDate(node.created_at)}</D:creationdate>`);
@@ -102,97 +108,89 @@ function parseDestination(request) {
   return decodeDavPath(u.pathname);
 }
 
-async function handleGet(request, db, path) {
+async function handleGet(request, ctx, path) {
   if (path === '/') {
     return new Response('D1 Drive WebDAV — this is the root collection.\n', {
       status: 200,
       headers: { 'content-type': 'text/plain; charset=utf-8' },
     });
   }
-  const node = await store.getNode(db, path);
+  const node = await vfs.stat(ctx, path);
   if (!node) return new Response('404 Not Found', { status: 404 });
-  if (node.is_folder) {
+  if (node.type === 'folder') {
     return new Response('405 Cannot GET a collection', { status: 405 });
   }
-  const fname = safeEnc(node.name);
-  const headers = {
-    'content-type': node.mime || 'application/octet-stream',
-    'content-length': String(node.size),
-    'content-disposition': `inline; filename*=UTF-8''${fname}`,
-    'accept-ranges': 'none',
-    'last-modified': httpDate(node.updated_at),
-    etag: `"${node.size}-${node.updated_at}"`,
-  };
-  if (request.method === 'HEAD') return new Response(null, { status: 200, headers });
-  const { bytes } = await store.readFile(db, path);
-  headers['content-length'] = String(bytes.byteLength);
-  return new Response(bytes, { status: 200, headers });
+  return serveEntry(request, node, (s, e) => vfs.openRead(ctx, path, node, s, e));
 }
 
-async function handlePut(request, db, path) {
+async function handlePut(request, ctx, path) {
   if (path === '/') return new Response('400 Invalid target', { status: 400 });
+  const hasLen = request.headers.has('content-length');
   const declared = Number(request.headers.get('content-length') || 0);
-  if (declared > store.MAX_FILE_SIZE) return new Response('413 File too large (max 50 MB)', { status: 413 });
+  const r = await vfs.resolve(ctx, path);
+  if (r.kind === 'd1' && declared > ctx.maxFileSize) {
+    return new Response(`413 File too large (max ${store.fmtMB(ctx.maxFileSize)})`, { status: 413 });
+  }
   // Lenient: auto-create parent collections so drag-drop "just works".
-  await store.mkdirp(db, store.parentOf(path));
-  const existing = await store.getNode(db, path);
-  const buf = await request.arrayBuffer();
-  const mime = request.headers.get('content-type')?.split(';')[0] ||
-               store.guessMime(path);
-  await store.writeFile(db, path, buf, mime);
+  if (store.parentOf(path) !== '/') await vfs.mkdir(ctx, store.parentOf(path), { parents: true });
+  const existing = await vfs.stat(ctx, path);
+  const mime = request.headers.get('content-type')?.split(';')[0] || store.guessMime(path);
+  // D1 consumes the stream in 512 KiB rows; mounts stream straight through.
+  const body = request.body || new Uint8Array(0);
+  await vfs.writeFile(ctx, path, body, { size: hasLen ? declared : null, mime });
   return new Response(null, { status: existing ? 204 : 201 });
 }
 
-async function handleMkcol(request, db, path) {
+async function handleMkcol(request, ctx, path) {
   if (path === '/') return new Response('405 Method Not Allowed', { status: 405 });
-  const existing = await store.getNode(db, path);
+  const existing = await vfs.stat(ctx, path);
   if (existing) return new Response('405 Method Not Allowed', { status: 405 });
-  const parent = await store.getNode(db, store.parentOf(path));
-  if (!parent || !parent.is_folder) return new Response('409 Conflict', { status: 409 });
-  await store.createFolder(db, path);
+  const parent = await vfs.stat(ctx, store.parentOf(path));
+  if (!parent || parent.type !== 'folder') return new Response('409 Conflict', { status: 409 });
+  await vfs.mkdir(ctx, path);
   return new Response(null, { status: 201 });
 }
 
-async function handleDelete(db, path) {
+async function handleDelete(ctx, path) {
   if (path === '/') return new Response('403 Forbidden', { status: 403 });
-  await store.deleteNode(db, path);
+  const node = await vfs.stat(ctx, path);
+  if (!node) return new Response('404 Not Found', { status: 404 });
+  if (node.mount) return new Response('403 Mounted storage cannot be deleted over WebDAV', { status: 403 });
+  await vfs.remove(ctx, path);
   return new Response(null, { status: 204 });
 }
 
-async function handleMoveCopy(request, db, path, isMove) {
+async function handleMoveCopy(request, ctx, path, isMove) {
   const dest = parseDestination(request);
   if (dest === 'EXTERNAL') return new Response('502 Destination must be on this server under /dav/', { status: 502 });
   if (!dest || dest === '/') return new Response('400 Bad Destination', { status: 400 });
   const overwrite = (request.headers.get('Overwrite') || 'T').toUpperCase() !== 'F';
 
-  const srcNode = await store.getNode(db, path);
+  const srcNode = await vfs.stat(ctx, path);
   if (!srcNode) return new Response('404 Not Found', { status: 404 });
   if (path === dest) return new Response('403 Forbidden', { status: 403 });
   if ((dest + '/').startsWith(path + '/')) return new Response('403 Cannot copy/move into itself', { status: 403 });
+  if (srcNode.mount && !isMove) return new Response('403 Cannot COPY a mount root', { status: 403 });
 
-  const destNode = await store.getNode(db, dest);
+  const destNode = await vfs.stat(ctx, dest);
   if (destNode && !overwrite) return new Response('412 Precondition Failed', { status: 412 });
 
   // Ensure destination parent chain exists (lenient like PUT).
-  await store.mkdirp(db, store.parentOf(dest));
+  if (store.parentOf(dest) !== '/') await vfs.mkdir(ctx, store.parentOf(dest), { parents: true });
 
-  // Replacing a folder, or replacing across types, needs the old target gone first.
-  // File → file replacement is done atomically inside moveNode/copyNode.
-  if (destNode && (destNode.is_folder || srcNode.is_folder)) await store.deleteNode(db, dest);
-
-  if (isMove) await store.moveNode(db, path, dest);
-  else await store.copyNode(db, path, dest, { overwrite: true });
+  if (isMove) await vfs.move(ctx, path, dest, { overwrite: true });
+  else await vfs.copy(ctx, path, dest, { overwrite: true });
   return new Response(null, { status: destNode ? 204 : 201 });
 }
 
 // Stateless "lock": enough for clients that insist on LOCK before writing.
-async function handleLock(request, db, path) {
+async function handleLock(request, ctx, path) {
   let created = false;
-  let node = await store.getNode(db, path);
+  let node = await vfs.stat(ctx, path);
   if (!node) {
-    await store.mkdirp(db, store.parentOf(path));
-    await store.writeFile(db, path, new ArrayBuffer(0), '');
-    node = await store.getNode(db, path);
+    if (store.parentOf(path) !== '/') await vfs.mkdir(ctx, store.parentOf(path), { parents: true });
+    await vfs.writeFile(ctx, path, new Uint8Array(0), { size: 0, mime: '' });
+    node = await vfs.stat(ctx, path);
     created = true;
   }
   const ifHdr = request.headers.get('If') || '';
@@ -211,8 +209,8 @@ async function handleLock(request, db, path) {
   });
 }
 
-async function handleProppatch(db, path) {
-  const node = await store.getNode(db, path);
+async function handleProppatch(ctx, path) {
+  const node = await vfs.stat(ctx, path);
   if (!node) return new Response('404 Not Found', { status: 404 });
   return xmlResponse(multistatus([
     `<D:response><D:href>${xmlEsc(hrefFor(node))}</D:href><D:propstat><D:prop/>` +
@@ -258,8 +256,8 @@ export async function onRequest({ request, env }) {
 async function handle({ request, env }) {
   const method = request.method.toUpperCase();
   try {
-    const db = env.DB;
-    if (!db) return new Response('500 D1 binding "DB" is not configured', { status: 500 });
+    if (!env.DB) return new Response('500 D1 binding "DB" is not configured', { status: 500 });
+    const ctx = vfs.createContext(env);
     const url = new URL(request.url);
     const path = decodeDavPath(url.pathname);
 
@@ -277,43 +275,44 @@ async function handle({ request, env }) {
             '<?xml version="1.0" encoding="utf-8"?>\n<D:error xmlns:D="DAV:"><D:propfind-finite-depth/></D:error>',
             { status: 403, headers: { 'content-type': 'application/xml; charset=utf-8' } });
         }
-        const node = await store.getNode(db, path);
+        const node = path === '/' ? { path: '/', name: '', type: 'folder', created_at: 0, updated_at: 0 }
+          : await vfs.stat(ctx, path);
         if (!node) return new Response('404 Not Found', { status: 404 });
         const responses = [propfindXml(url.pathname, node)];
-        if (depthHeader !== '0' && node.is_folder) {
-          const children = await store.listChildren(db, path);
+        if (depthHeader !== '0' && node.type === 'folder') {
+          const children = await vfs.list(ctx, path);
           for (const c of children) responses.push(propfindXml(url.pathname, c));
         }
         return xmlResponse(multistatus(responses));
       }
 
       case 'PROPPATCH':
-        return await handleProppatch(db, path);
+        return await handleProppatch(ctx, path);
 
       case 'LOCK':
-        return await handleLock(request, db, path);
+        return await handleLock(request, ctx, path);
 
       case 'UNLOCK':
         return new Response(null, { status: 204 });
 
       case 'GET':
       case 'HEAD':
-        return await handleGet(request, db, path);
+        return await handleGet(request, ctx, path);
 
       case 'PUT':
-        return await handlePut(request, db, path);
+        return await handlePut(request, ctx, path);
 
       case 'MKCOL':
-        return await handleMkcol(request, db, path);
+        return await handleMkcol(request, ctx, path);
 
       case 'DELETE':
-        return await handleDelete(db, path);
+        return await handleDelete(ctx, path);
 
       case 'MOVE':
-        return await handleMoveCopy(request, db, path, true);
+        return await handleMoveCopy(request, ctx, path, true);
 
       case 'COPY':
-        return await handleMoveCopy(request, db, path, false);
+        return await handleMoveCopy(request, ctx, path, false);
 
       default:
         return new Response(`405 Method ${method} Not Allowed`, {

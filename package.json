@@ -4,7 +4,7 @@
   "private": true,
   "description": "Cloud Drive on Cloudflare: Pages frontend + D1 blob storage + WebDAV",
   "scripts": {
-    "dev": "wrangler pages dev -p 8788",
+    "dev": "wrangler pages dev --port 8788",
     "deploy": "wrangler pages deploy",
     "db:init:local": "wrangler d1 execute d1-drive --local --file=schema.sql",
     "db:init:remote": "wrangler d1 execute d1-drive --remote --file=schema.sql"
