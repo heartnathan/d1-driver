@@ -52,10 +52,27 @@ async function api(route, opts = {}) {
     toast('Sign-in required — reload to enter credentials', 'err');
     throw new Error('401');
   }
+  if (!r.ok) throw await responseError(r);
   let data = null;
   try { data = await r.json(); } catch {}
-  if (!r.ok) throw new Error(data?.error || r.statusText || 'Request failed');
   return data;
+}
+
+// Turn a failed response into an Error with the server's real message. Cloudflare's
+// own error pages (HTML, e.g. 1102 "Worker exceeded resource limits") are summarised.
+async function responseError(r) {
+  const text = await r.text().catch(() => '');
+  let msg = '';
+  try { msg = JSON.parse(text).error || ''; } catch {}
+  if (!msg) {
+    const cf = /error code:?\s*(\d{3,4})|Error\s+(\d{4})/i.exec(text);
+    const code = cf && (cf[1] || cf[2]);
+    const hint = { 1102: 'Worker exceeded its CPU/memory limit', 1101: 'Worker threw an exception', 1015: 'rate limited' }[code];
+    msg = `HTTP ${r.status}${code ? ` (Cloudflare error ${code}${hint ? ': ' + hint : ''})` : r.statusText ? ' ' + r.statusText : ''}`;
+  } else if (r.status >= 500) msg = `${msg} (HTTP ${r.status})`;
+  const e = new Error(msg);
+  e.status = r.status;
+  return e;
 }
 const jsonReq = (route, body) =>
   api(route, {
@@ -287,7 +304,7 @@ function ctxActions(items) {
   if (one && one.type === 'file' && isEditable(one)) out.push(a('edit', 'Edit'));
   if (one && one.type === 'file' && isOffice(one)) out.push(a('office', 'View online (Office)'));
   out.push('-');
-  if (one) out.push(a('share', 'Share…'));
+  if (one && one.type === 'file') out.push(a('share', 'Share…'));
   if (one && one.type === 'file') out.push(a('copylink', 'Copy private link'));
   out.push('-');
   if (one) out.push(a('rename', one.mount ? 'Rename mount' : 'Rename'));
@@ -394,13 +411,55 @@ async function handleAction(act, items) {
 function parentOf(p) { return p.slice(0, p.lastIndexOf('/')) || '/'; }
 function joinName(dir, name) { return dir === '/' ? '/' + name : dir + '/' + name; }
 
-function downloadFile(path) {
+const RANGED_DL_MIN = 4 * 1024 * 1024;
+
+async function downloadFile(path) {
+  const item = state.items.find((i) => i.path === path);
   const a = document.createElement('a');
-  a.href = '/api/download?path=' + encodeURIComponent(path);
-  a.download = '';
+  a.download = item ? item.name : '';
+  // Large D1 files are fetched in Range pieces (each answer is small enough for
+  // the Workers CPU limit) and saved from memory; everything else is a plain link.
+  if (item && !item.backend && item.size > RANGED_DL_MIN) {
+    try {
+      toast(`Downloading ${item.name}…`);
+      const blob = await fetchRanged('/api/download?path=' + encodeURIComponent(path), item.size, item.mime);
+      a.href = URL.createObjectURL(blob);
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60e3);
+      return;
+    } catch (e) { toast(`Download failed: ${e.message}`, 'err'); return; }
+  }
+  a.href = '/api/download?path=' + encodeURIComponent(path) + '&dl=1';
   document.body.appendChild(a);
   a.click();
   a.remove();
+}
+
+// Fetch [0, size) with sequential Range requests (the server may answer with less
+// than asked — we continue from wherever it stopped), 5 attempts per request.
+async function fetchRanged(url, size, mime) {
+  const parts = [];
+  let pos = 0;
+  while (pos < size) {
+    let lastErr;
+    let got = null;
+    for (let attempt = 0; attempt < PIECE_ATTEMPTS && !got; attempt++) {
+      if (attempt) await sleep(500 * 2 ** (attempt - 1));
+      try {
+        const r = await fetch(url, { credentials: 'same-origin', headers: { Range: `bytes=${pos}-${Math.min(size, pos + 8 * 1024 * 1024) - 1}` } });
+        if (!r.ok) { lastErr = await responseError(r); if (!retryable(lastErr)) break; continue; }
+        const buf = await r.arrayBuffer();
+        if (r.status === 200) { if (buf.byteLength !== size) { lastErr = new Error('incomplete response'); continue; } return new Blob([buf], { type: mime || '' }); }
+        const cr = /bytes (\d+)-/.exec(r.headers.get('content-range') || '');
+        if (!buf.byteLength || !cr || Number(cr[1]) !== pos) { lastErr = new Error('bad range response'); continue; }
+        got = buf;
+      } catch (e) { lastErr = e; }
+    }
+    if (!got) throw lastErr || new Error('Download failed');
+    parts.push(got);
+    pos += got.byteLength;
+  }
+  return new Blob(parts, { type: mime || '' });
 }
 
 function openItem(item) {
@@ -550,9 +609,17 @@ async function previewItem(item) {
   holder.className = 'preview-holder';
   let wide = false;
 
+  // <img>/<iframe> fetch without Range; large D1 files are fetched in Range
+  // pieces instead (each request stays within the Workers CPU budget).
+  let blobUrl = null;
+  if ((cat === 'image' || cat === 'pdf') && !item.backend && item.size > 2 * 1024 * 1024) {
+    try { blobUrl = URL.createObjectURL(await fetchRanged(url, item.size, item.mime)); } catch { /* fall back to plain URL */ }
+  }
+  const src = blobUrl || url;
+
   try {
     if (cat === 'image') {
-      holder.innerHTML = `<img src="${url}" alt="">`;
+      holder.innerHTML = `<img src="${src}" alt="">`;
       wide = true;
     } else if (cat === 'video') {
       holder.innerHTML = `<video src="${url}" controls autoplay playsinline preload="metadata"></video>`;
@@ -560,7 +627,7 @@ async function previewItem(item) {
     } else if (cat === 'audio') {
       holder.innerHTML = `<audio src="${url}" controls autoplay preload="metadata"></audio>`;
     } else if (cat === 'pdf') {
-      holder.innerHTML = `<iframe class="pdf-frame" src="${url}" title="PDF preview"></iframe>`;
+      holder.innerHTML = `<iframe class="pdf-frame" src="${src}" title="PDF preview"></iframe>`;
       wide = true;
     } else if (isOffice(item)) {
       holder.innerHTML = `<p class="msg">Office documents can be opened with Microsoft's online viewer (creates a temporary 1-hour public link).</p>`;
@@ -591,6 +658,7 @@ async function previewItem(item) {
   actions.push({ label: 'Share…', onClick: () => shareDialog(item) });
   actions.push({ label: 'Close' });
   await buildModal(item.name, body, actions, { cls: wide ? 'wide' : '' });
+  if (blobUrl) URL.revokeObjectURL(blobUrl);
 }
 
 function ext(name) { return (name.split('.').pop() || '').toLowerCase(); }
@@ -681,16 +749,37 @@ function fmtExpiry(s) {
   return `expires ${new Date(s.expires_at).toLocaleDateString()}`;
 }
 
+// Direct link = the raw file; pasted into Markdown/HTML it renders inline.
+function shareKind(path) {
+  const e = ext(path);
+  if (/^(png|jpe?g|gif|webp|svg|avif|bmp|ico)$/.test(e)) return 'image';
+  if (/^(mp4|webm|mov|m4v|ogv|mkv)$/.test(e)) return 'video';
+  if (/^(mp3|wav|ogg|oga|flac|m4a|aac|opus)$/.test(e)) return 'audio';
+  return 'other';
+}
+function shareMarkdown(s) {
+  const url = location.origin + s.direct;
+  const name = s.path.split('/').pop();
+  const mdText = name.replace(/([\[\]\\])/g, '\\$1');
+  switch (shareKind(s.path)) {
+    case 'image': return `![${mdText}](${url})`;
+    case 'video': return `<video src="${url}" controls></video>`;
+    case 'audio': return `<audio src="${url}" controls></audio>`;
+    default: return `[${mdText}](${url})`;
+  }
+}
+
 function shareRowHtml(s, { showPath = false } = {}) {
-  const st = s.status !== 'active' ? ` <span class="pill bad">${s.status}</span>` : '';
+  const st = s.status !== 'active' ? ` <span class="pill bad">${s.status === 'unsupported' ? 'folder link (no longer supported)' : s.status}</span>` : '';
   return `<div class="share-row" data-token="${escAttr(s.token)}">
     <div class="share-info">
       ${showPath ? `<strong>${escHtml(s.path)}</strong>` : ''}
-      <span>${s.has_password ? '🔒 ' : ''}${fmtExpiry(s)} · ${s.downloads}${s.max_downloads ? '/' + s.max_downloads : ''} downloads · ${s.views} views${st}</span>
+      ${s.direct ? `<code class="share-url" title="Direct link">${escHtml(location.origin + s.direct)}</code>` : ''}
+      <span>${s.has_password ? '🔒 needs ?pwd=… · ' : ''}${fmtExpiry(s)} · ${s.downloads}${s.max_downloads ? '/' + s.max_downloads : ''} downloads${st}</span>
     </div>
     <div class="share-btns">
-      <button class="btn small ghost" data-copy="${escAttr(location.origin + s.url)}" title="Copy preview link">Page</button>
-      ${s.direct ? `<button class="btn small ghost" data-copy="${escAttr(location.origin + s.direct)}" title="Copy direct link">Direct</button>` : ''}
+      ${s.direct ? `<button class="btn small primary" data-copy="${escAttr(location.origin + s.direct)}" title="Copy the direct link">Copy</button>
+      <button class="btn small ghost" data-copy="${escAttr(shareMarkdown(s))}" data-what="Markdown" title="Copy as Markdown (renders inline)">Copy Markdown</button>` : ''}
       <button class="btn small danger" data-revoke="${escAttr(s.token)}">Revoke</button>
     </div>
   </div>`;
@@ -699,7 +788,7 @@ function shareRowHtml(s, { showPath = false } = {}) {
 function bindShareRows(root, refresh) {
   root.addEventListener('click', async (e) => {
     const c = e.target.closest('[data-copy]');
-    if (c) { await copyText(c.dataset.copy); toast('Link copied', 'ok'); return; }
+    if (c) { await copyText(c.dataset.copy); toast(`${c.dataset.what || 'Direct link'} copied`, 'ok'); return; }
     const r = e.target.closest('[data-revoke]');
     if (r) {
       try {
@@ -712,12 +801,13 @@ function bindShareRows(root, refresh) {
 }
 
 async function shareDialog(item) {
+  if (item.type !== 'file') { toast('Only files can be shared', 'err'); return; }
   const wrap = document.createElement('div');
   wrap.className = 'form';
   wrap.innerHTML = `
-    <p class="msg">Anyone with the link can ${item.type === 'folder' ? 'browse and download this folder' : 'view and download this file'} — no login needed.</p>
+    <p class="msg">Creates a direct link to the raw file — anyone with it can view and download the file, no login needed. Paste it into Markdown and images, videos and audio render inline.</p>
     <label>Expires<select name="exp">${EXPIRY.map(([v, l]) => `<option value="${v}" ${v === '604800' ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
-    <label>Password <small>(optional)</small><input type="text" name="pw" autocomplete="new-password" placeholder="Leave empty for no password"></label>
+    <label>Password <small>(optional — the link then needs ?pwd=…, which also works in embeds)</small><input type="text" name="pw" autocomplete="new-password" placeholder="Leave empty for no password"></label>
     <label>Max downloads <small>(optional)</small><input type="number" name="max" min="1" placeholder="Unlimited"></label>
     <div class="share-result" hidden></div>
     <div class="share-existing"></div>`;
@@ -734,24 +824,25 @@ async function shareDialog(item) {
   await buildModal(`Share “${item.name}”`, wrap, [
     { label: 'Close' },
     { label: 'Create link', cls: 'primary', onClick: async () => {
+      const password = $('[name=pw]', wrap).value || '';
       const body = {
         path: item.path,
         expires_in: $('[name=exp]', wrap).value ? Number($('[name=exp]', wrap).value) : null,
-        password: $('[name=pw]', wrap).value || undefined,
+        password: password || undefined,
         max_downloads: $('[name=max]', wrap).value ? Number($('[name=max]', wrap).value) : null,
       };
       try {
         const { share } = await jsonReq('/shares', body);
         const res = $('.share-result', wrap);
-        const page = location.origin + share.url;
-        const direct = share.direct ? location.origin + share.direct : null;
+        const direct = location.origin + share.direct + (password ? '?pwd=' + encodeURIComponent(password) : '');
+        const md = shareMarkdown({ ...share, direct: share.direct + (password ? '?pwd=' + encodeURIComponent(password) : '') });
         res.hidden = false;
-        res.innerHTML = `<h4>New link ${share.has_password ? '(password protected)' : ''}</h4>
-          <div class="link-row"><input type="text" readonly value="${escAttr(page)}"><button class="btn small primary" data-copy="${escAttr(page)}">Copy page link</button></div>
-          ${direct ? `<div class="link-row"><input type="text" readonly value="${escAttr(direct)}"><button class="btn small ghost" data-copy="${escAttr(direct)}">Copy direct link</button></div>
-          <p class="msg small">The direct link serves the raw file (players, embeds, download managers)${share.has_password ? '; append ?pwd=PASSWORD or open the page link first' : ''}.</p>` : ''}`;
-        await copyText(page);
-        toast('Share link created and copied', 'ok');
+        res.innerHTML = `<h4>New direct link ${share.has_password ? '(password protected)' : ''}</h4>
+          <div class="link-row"><input type="text" readonly value="${escAttr(direct)}"><button class="btn small primary" data-copy="${escAttr(direct)}">Copy</button></div>
+          <div class="link-row"><input type="text" readonly value="${escAttr(md)}"><button class="btn small ghost" data-copy="${escAttr(md)}" data-what="Markdown">Copy Markdown</button></div>
+          <p class="msg small">Serves the raw file inline (Markdown, HTML, players, download managers). Add <code>?dl=1</code> to force a download.${share.has_password ? ' The password is part of the link above — anyone with it can open the file.' : ''}</p>`;
+        await copyText(direct);
+        toast('Direct link created and copied', 'ok');
         refresh();
       } catch (e) { toast(e.message, 'err'); }
     } },
@@ -766,7 +857,7 @@ async function sharesManager() {
     try {
       const { shares } = await api('/shares');
       list.innerHTML = shares.length ? shares.map((s) => shareRowHtml(s, { showPath: true })).join('')
-        : '<p class="msg">No shared links yet. Right-click a file or folder → Share…</p>';
+        : '<p class="msg">No shared links yet. Right-click a file → Share…</p>';
     } catch (e) { list.innerHTML = `<p class="msg">${escHtml(e.message)}</p>`; }
   };
   bindShareRows(list, refresh);
@@ -921,8 +1012,9 @@ async function mountsDialog(editId = null) {
 
 /* ── uploads ─────────────────────────────────────────────────────────── */
 
-const DEFAULT_PIECE = 4 * 1024 * 1024;  // D1: bytes per HTTP request (8 × 512 KiB chunks)
+const DEFAULT_PIECE = 1024 * 1024;  // D1: bytes per HTTP request (the server says pieceSize)
 const PIECE_PARALLEL = 3;
+const PIECE_ATTEMPTS = 5;           // per piece; retried only on network errors / 5xx / 408 / 429
 
 let trayVisible = false;
 
@@ -935,6 +1027,9 @@ async function uploadFiles(fileList) {
   for (const file of files) uploadOne(file);
 }
 
+const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+const retryable = (e) => !e.status || e.status >= 500 || e.status === 408 || e.status === 429;
+
 async function uploadOne(file) {
   if (state.backend === 'd1' && file.size > state.config.maxFileSize) {
     toast(`${file.name}: too large (max ${fmtBytes(state.config.maxFileSize)})`, 'err');
@@ -944,15 +1039,18 @@ async function uploadOne(file) {
   el.className = 'up-item';
   el.innerHTML = `
     <div class="row1"><span class="nm">${escHtml(file.name)}</span><span class="st">0%</span></div>
-    <div class="up-bar"><i></i></div>`;
+    <div class="up-bar"><i></i></div>
+    <div class="up-msg" hidden></div>`;
   $('#upload-list').appendChild(el);
-  const bar = $('.up-bar i', el), st = $('.st', el), nm = $('.nm', el);
+  const bar = $('.up-bar i', el), st = $('.st', el), nm = $('.nm', el), msgEl = $('.up-msg', el);
 
   const setPct = (p, label) => {
     bar.style.width = p + '%';
     st.textContent = label ?? (p >= 100 ? 'finishing…' : p + '%');
   };
 
+  let id = null;
+  let failed = false;
   try {
     nm.textContent = file.name.length > 34 ? file.name.slice(0, 31) + '…' : file.name;
     const target = joinName(state.path, file.name);
@@ -962,7 +1060,7 @@ async function uploadOne(file) {
       size: file.size,
       mime: file.type || '',
     });
-    const id = init.id;
+    id = init.id;
     const pieceSize = init.pieceSize || DEFAULT_PIECE;
     setPct(1);
 
@@ -974,28 +1072,39 @@ async function uploadOne(file) {
       let doneBytes = 0;
       let nextSeq = 0;
       const workers = Array.from({ length: Math.min(PIECE_PARALLEL, totalPieces) }, async () => {
-        while (nextSeq < totalPieces) {
+        while (nextSeq < totalPieces && !failed) {
           const seq = nextSeq++;
           const start = seq * pieceSize;
           const blob = file.slice(start, Math.min(start + pieceSize, file.size));
-          await sendPieceWithRetry(id, seq, blob);
+          try {
+            await sendPieceWithRetry(id, seq, blob, () => failed);
+          } catch (e) { failed = true; throw e; }
           doneBytes += blob.size;
           setPct(Math.min(99, Math.round((doneBytes / file.size) * 100)));
         }
       });
-      await Promise.all(workers);
+      const results = await Promise.allSettled(workers);
+      const bad = results.find((r) => r.status === 'rejected');
+      if (bad) throw bad.reason;
     }
     await jsonReq('/upload-finish', { id, size: file.size });
+    id = null;
     el.classList.add('done');
     setPct(100, '✓ done');
     setTimeout(() => el.remove(), 2500);
     if (state.path === parentOf(target)) await load(state.path, { push: false });
     refreshUsage();
   } catch (e) {
+    failed = true;
+    // Discard the staged upload so no broken file is left behind (the server
+    // also garbage-collects abandoned uploads after an hour).
+    if (id != null) jsonReq('/upload-abort', { id }).catch(() => {});
     el.classList.add('err');
     st.textContent = 'failed';
     nm.title = e.message;
-    toast(`Upload failed: ${e.message}`, 'err');
+    msgEl.hidden = false;
+    msgEl.textContent = e.message;
+    toast(`Upload of ${file.name} failed: ${e.message}`, 'err');
   }
 }
 
@@ -1009,29 +1118,34 @@ function xhrUpload(url, body, onProgress) {
       if (x.status >= 200 && x.status < 300) return resolve();
       let msg = `HTTP ${x.status}`;
       try { msg = JSON.parse(x.responseText).error || msg; } catch {}
-      reject(new Error(msg));
+      reject(Object.assign(new Error(msg), { status: x.status }));
     };
     x.onerror = () => reject(new Error('Network error'));
     x.send(body);
   });
 }
 
-async function sendPieceWithRetry(id, seq, blob) {
+// Send one piece; retry with exponential backoff + jitter (≈0.5, 1, 2, 4 s) on
+// network errors and 5xx/408/429 only. 4xx answers are final.
+async function sendPieceWithRetry(id, seq, blob, cancelled = () => false) {
   let lastErr;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < PIECE_ATTEMPTS; attempt++) {
+    if (attempt) await sleep(500 * 2 ** (attempt - 1) * (0.75 + Math.random() * 0.5));
+    if (cancelled()) throw lastErr || new Error('Upload cancelled');
     try {
       const r = await fetch(`/api/upload-piece?id=${encodeURIComponent(id)}&seq=${seq}`, {
         method: 'POST',
         credentials: 'same-origin',
         body: blob,
       });
-      if (!r.ok) {
-        const data = await r.json().catch(() => ({}));
-        throw new Error(data.error || `HTTP ${r.status}`);
-      }
-      return;
-    } catch (e) { lastErr = e; await new Promise((res) => setTimeout(res, 600 * (attempt + 1))); }
+      if (r.ok) return;
+      lastErr = await responseError(r);
+    } catch (e) {
+      lastErr = e instanceof TypeError ? new Error(`Network error (${e.message})`) : e;
+    }
+    if (!retryable(lastErr)) break;
   }
+  lastErr.message = `piece ${seq + 1}: ${lastErr.message}`;
   throw lastErr;
 }
 
