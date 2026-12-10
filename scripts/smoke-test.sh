@@ -56,21 +56,30 @@ curl -s -H "Range: bytes=524000-1600000" "$U" -o /tmp/r.bin
 tail -c +524001 /tmp/test.bin | head -c 1076001 > /tmp/r.exp
 cmp -s /tmp/r.bin /tmp/r.exp && check "range (non-uniform layout) bytes" same same || check "range (non-uniform layout) bytes" same different
 
-# 4b. real browser path: 4 MiB pieces (5 MiB file = 4 MiB + 1 MiB), out of order
+# 4b. real browser path: server-sized pieces (pieceSize from init), sent out of order
 head -c 5242880 /dev/urandom > /tmp/test5.bin
 INIT=$(curl -s -X POST "$B/api/upload-init" -H 'content-type: application/json' \
   -d '{"path":"/photos/five.bin","size":5242880,"mime":"application/octet-stream"}')
-ID5=$(echo "$INIT" | sed 's/.*"id":\([0-9]*\).*/\1/')
-dd if=/tmp/test5.bin bs=4194304 skip=1 count=1 of=/tmp/p1.bin status=none
-dd if=/tmp/test5.bin bs=4194304 skip=0 count=1 of=/tmp/p0.bin status=none
-C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/api/upload-piece?id=$ID5&seq=1" --data-binary @/tmp/p1.bin)
-check "4MiB-piece upload seq=1" 200 "$C"
-C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/api/upload-piece?id=$ID5&seq=0" --data-binary @/tmp/p0.bin)
-check "4MiB-piece upload seq=0" 200 "$C"
+ID5=$(echo "$INIT" | jget "d['id']"); PS=$(echo "$INIT" | jget "d['pieceSize']")
+NP=$(( (5242880 + PS - 1) / PS )); OKP=0
+for SEQ in $(seq $((NP-1)) -1 0); do
+  dd if=/tmp/test5.bin bs=$PS skip=$SEQ count=1 of=/tmp/p.bin status=none
+  C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/api/upload-piece?id=$ID5&seq=$SEQ" --data-binary @/tmp/p.bin)
+  [ "$C" = "200" ] && OKP=$((OKP+1))
+done
+check "server-size pieces uploaded out of order ($NP x $PS)" $NP $OKP
 C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/api/upload-finish" -H 'content-type: application/json' -d "{\"id\":$ID5,\"size\":5242880}")
-check "4MiB-piece finish" 200 "$C"
+check "server-size piece finish" 200 "$C"
 curl -s "$B/api/download?path=%2Fphotos%2Ffive.bin" -o /tmp/dl5.bin
-if cmp -s /tmp/test5.bin /tmp/dl5.bin; then check "4MiB-piece download matches" same same; else check "4MiB-piece download matches" same different; fi
+if cmp -s /tmp/test5.bin /tmp/dl5.bin; then check "server-size piece download matches" same same; else check "server-size piece download matches" same different; fi
+C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/api/upload-piece?id=$ID5&seq=0" --data-binary @/tmp/p.bin)
+check "piece into a finished (non-staged) file -> 404" 404 "$C"
+head -c $((PS+1)) /dev/zero > /tmp/toobig.bin
+INIT=$(curl -s -X POST "$B/api/upload-init" -H "$J" -d '{"path":"/photos/tb.bin","size":9000000}')
+IDT=$(echo "$INIT" | jget "d['id']")
+C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/api/upload-piece?id=$IDT&seq=0" --data-binary @/tmp/toobig.bin)
+check "piece larger than pieceSize -> 413" 413 "$C"
+curl -s -o /dev/null -X POST "$B/api/upload-abort" -H "$J" -d "{\"id\":$IDT}"
 # Range / conditional requests on a uniform-layout file
 U5="$B/api/download?path=%2Fphotos%2Ffive.bin"
 C=$(curl -s -o /tmp/r.bin -w "%{http_code}" -H "Range: bytes=4194000-4195000" "$U5")
@@ -95,6 +104,83 @@ check "WebDAV accept-ranges" bytes "$AR"
 
 C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/api/delete" -H 'content-type: application/json' -d '{"path":"/photos/five.bin"}')
 check "cleanup five.bin" 200 "$C"
+
+# 4e. staged uploads: invisible until finish, abort cleans up, failed finish
+#     leaves nothing, overwrite keeps the old file until finish
+DBF=$(ls .wrangler/state/v3/d1/miniflare-D1DatabaseObject/*.sqlite 2>/dev/null | head -1)
+sq() { python3 -c "import sqlite3,sys; c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True); print(c.execute(sys.argv[2]).fetchone()[0])" "$DBF" "$1"; }
+head -c 1500000 /dev/urandom > /tmp/st.bin
+INIT=$(curl -s -X POST "$B/api/upload-init" -H "$J" -d '{"path":"/photos/staged.bin","size":1500000}')
+SID=$(echo "$INIT" | jget "d['id']"); PS=$(echo "$INIT" | jget "d['pieceSize']")
+dd if=/tmp/st.bin bs=$PS skip=0 count=1 of=/tmp/p.bin status=none
+curl -s -o /dev/null -X POST "$B/api/upload-piece?id=$SID&seq=0" --data-binary @/tmp/p.bin
+C=$(curl -s -o /dev/null -w "%{http_code}" "$B/api/stat?path=%2Fphotos%2Fstaged.bin")
+check "staged upload: stat -> 404 before finish" 404 "$C"
+curl -s "$B/api/list?path=/photos" | grep -q 'staged.bin' && check "staged upload not listed" ok listed || check "staged upload not listed" ok ok
+C=$(curl -s -o /dev/null -w "%{http_code}" "$B/api/download?path=%2Fphotos%2Fstaged.bin")
+check "staged upload: download -> 404" 404 "$C"
+C=$(curl -s -o /dev/null -w "%{http_code}" -X PROPFIND -H "Depth: 0" "$B/dav/photos/staged.bin")
+check "staged upload: WebDAV PROPFIND -> 404" 404 "$C"
+C=$(curl -s -o /dev/null -w "%{http_code}" "$B/api/list?path=%2F.__stage__")
+check "staging area not browsable" 404 "$C"
+C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/api/mkdir" -H "$J" -d '{"path":"/.__stage__/x"}')
+check "staging area reserved" 400 "$C"
+# finish with a missing piece -> 400, and nothing is left (node + chunks gone)
+C=$(curl -s -o /tmp/fin.json -w "%{http_code}" -X POST "$B/api/upload-finish" -H "$J" -d "{\"id\":$SID,\"size\":1500000}")
+check "finish with missing piece -> 400" 400 "$C"
+grep -q 'incomplete' /tmp/fin.json && check "finish error names the problem" ok ok || check "finish error names the problem" ok "$(cat /tmp/fin.json)"
+C=$(curl -s -o /dev/null -w "%{http_code}" "$B/api/stat?path=%2Fphotos%2Fstaged.bin")
+check "failed finish leaves no node" 404 "$C"
+if [ -n "$DBF" ]; then
+  check "failed finish leaves no staged rows/chunks" "0 0" "$(sq "select count(*) from nodes where id=$SID") $(sq "select count(*) from chunks where node_id=$SID")"
+fi
+C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/api/upload-piece?id=$SID&seq=1" --data-binary @/tmp/p.bin)
+check "piece after failed finish -> 404" 404 "$C"
+# abort cleans up
+INIT=$(curl -s -X POST "$B/api/upload-init" -H "$J" -d '{"path":"/photos/staged.bin","size":1500000}')
+AID=$(echo "$INIT" | jget "d['id']")
+curl -s -o /dev/null -X POST "$B/api/upload-piece?id=$AID&seq=0" --data-binary @/tmp/p.bin
+C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/api/upload-abort" -H "$J" -d "{\"id\":$AID}")
+check "upload-abort" 200 "$C"
+C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/api/upload-abort" -H "$J" -d "{\"id\":$AID}")
+check "upload-abort is idempotent" 200 "$C"
+if [ -n "$DBF" ]; then
+  check "abort removes staged node + chunks" "0 0" "$(sq "select count(*) from nodes where id=$AID") $(sq "select count(*) from chunks where node_id=$AID")"
+fi
+C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/api/upload-finish" -H "$J" -d "{\"id\":$AID,\"size\":1500000}")
+check "finish after abort -> 404" 404 "$C"
+C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/api/upload-abort" -H "$J" -d '{"id":"x/../1"}')
+check "upload-abort bad id -> 400" 400 "$C"
+# overwrite keeps the old file intact until finish
+OLD_UPD=$(curl -s "$B/api/stat?path=%2Fphotos%2Fbig-test.bin" | jget "d['updated_at']")
+INIT=$(curl -s -X POST "$B/api/upload-init" -H "$J" -d '{"path":"/photos/big-test.bin","size":1500000}')
+OID=$(echo "$INIT" | jget "d['id']")
+for SEQ in 0 1; do
+  dd if=/tmp/st.bin bs=$PS skip=$SEQ count=1 of=/tmp/p.bin status=none
+  curl -s -o /dev/null -X POST "$B/api/upload-piece?id=$OID&seq=$SEQ" --data-binary @/tmp/p.bin
+done
+curl -s "$B/api/download?path=%2Fphotos%2Fbig-test.bin" -o /tmp/mid.bin
+cmp -s /tmp/test.bin /tmp/mid.bin && check "overwrite: old file intact during upload" same same || check "overwrite: old file intact during upload" same different
+SZ=$(curl -s "$B/api/stat?path=%2Fphotos%2Fbig-test.bin" | jget "d['size']")
+check "overwrite: old size shown during upload" 3145728 "$SZ"
+C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/api/upload-finish" -H "$J" -d "{\"id\":$OID,\"size\":1500000}")
+check "overwrite: finish" 200 "$C"
+curl -s "$B/api/download?path=%2Fphotos%2Fbig-test.bin" -o /tmp/new.bin
+cmp -s /tmp/st.bin /tmp/new.bin && check "overwrite: new content after finish" same same || check "overwrite: new content after finish" same different
+check "overwrite: exactly one node at the path" 1 "$(curl -s "$B/api/list?path=/photos" | jget "len([i for i in d['items'] if i['name']=='big-test.bin'])")"
+# put the original back for the later checks (overwrite via upload again)
+INIT=$(curl -s -X POST "$B/api/upload-init" -H "$J" -d '{"path":"/photos/big-test.bin","size":3145728}')
+RID=$(echo "$INIT" | jget "d['id']"); N=0
+for SEQ in 0 1 2; do
+  dd if=/tmp/test.bin bs=$PS skip=$SEQ count=1 of=/tmp/p.bin status=none
+  curl -s -o /dev/null -X POST "$B/api/upload-piece?id=$RID&seq=$SEQ" --data-binary @/tmp/p.bin
+done
+C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/api/upload-finish" -H "$J" -d "{\"id\":$RID,\"size\":3145728}")
+check "overwrite back to original" 200 "$C"
+# D1 range answers are capped (CPU budget); clients continue from Content-Range
+CR=$(curl -s -D - -o /tmp/r.bin -H "Range: bytes=0-" "$B/api/download?path=%2Fphotos%2Fbig-test.bin" | tr -d '\r' | grep -i '^content-range' | cut -d' ' -f2-)
+check "open-ended range capped to 2 MiB window" "bytes 0-2097151/3145728" "$CR"
+head -c 2097152 /tmp/test.bin | cmp -s - /tmp/r.bin && check "capped range bytes" same same || check "capped range bytes" same different
 
 # 4c. >50 MB rejected at init
 C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/api/upload-init" -H 'content-type: application/json' \
@@ -198,50 +284,56 @@ check "write keeps text mime" "text/markdown" "$MIME"
 C=$(head -c 6000000 /dev/zero | curl -s -o /dev/null -w "%{http_code}" -X PUT "$B/api/write?path=%2Fdocs%2Fbig.txt" --data-binary @-)
 check "write > 5 MB -> 413" 413 "$C"
 
-# 20. share links
+# 20. share links (direct links only, files only)
 S=$(curl -s -X POST "$B/api/shares" -H "$J" -d '{"path":"/docs/edit.md","expires_in":3600}')
 TK=$(echo "$S" | jget "d['share']['token']")
 check "share token length >= 22" 1 "$(test ${#TK} -ge 22 && echo 1 || echo 0)"
-C=$(curl -s -o /tmp/page.html -w "%{http_code}" "$B/s/$TK")
-check "public share page" 200 "$C"
-grep -q 'edit.md' /tmp/page.html && check "share page shows name" ok ok || check "share page shows name" ok missing
+check "share url is the direct link" "/d/$TK/edit.md" "$(echo "$S" | jget "d['share']['url']")"
 check "direct link content" "# two" "$(curl -s "$B/d/$TK/edit.md")"
+curl -s -I "$B/d/$TK/edit.md" | tr -d '\r' > /tmp/h2.txt
+check "direct link content-type" "text/markdown" "$(grep -i '^content-type:' /tmp/h2.txt | cut -d' ' -f2)"
+check "direct link inline disposition" inline "$(grep -i '^content-disposition:' /tmp/h2.txt | cut -d' ' -f2 | tr -d ';')"
+check "direct link CORP cross-origin" cross-origin "$(grep -i '^cross-origin-resource-policy:' /tmp/h2.txt | cut -d' ' -f2)"
+check "direct link no X-Frame-Options" 0 "$(grep -ci '^x-frame-options' /tmp/h2.txt)"
+check "direct link CORS *" "*" "$(grep -i '^access-control-allow-origin:' /tmp/h2.txt | cut -d' ' -f2)"
+check "open link cacheable 5 min" "public, max-age=300" "$(grep -i '^cache-control:' /tmp/h2.txt | cut -d' ' -f2-)"
 C=$(curl -s -o /dev/null -w "%{http_code}" -H "Range: bytes=2-4" "$B/d/$TK")
 check "direct link range -> 206" 206 "$C"
 C=$(curl -s -o /dev/null -w "%{http_code}" "$B/d/$TK/other-name.md")
 check "direct link wrong name -> 404" 404 "$C"
-C=$(curl -s -o /dev/null -w "%{http_code}" "$B/s/AAAAAAAAAAAAAAAAAAAAAAAA")
+C=$(curl -s -o /dev/null -w "%{http_code}" "$B/d/AAAAAAAAAAAAAAAAAAAAAAAA/x")
 check "unknown share -> 404" 404 "$C"
+C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/d/$TK/edit.md")
+check "direct link POST -> 405" 405 "$C"
 DL=$(curl -s "$B/api/shares?path=%2Fdocs%2Fedit.md" | jget "d['shares'][0]['downloads']")
 check "range requests not counted (1 download)" 1 "$DL"
-# folder share with password + max downloads
-S=$(curl -s -X POST "$B/api/shares" -H "$J" -d '{"path":"/docs","password":"s3cret","max_downloads":3}')
+C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$B/api/shares" -H "$J" -d '{"path":"/docs"}')
+check "folder share rejected" 400 "$C"
+test -e "functions/s" && check "no /s/ page route" absent present || check "no /s/ page route" absent absent
+# password + max downloads (via ?pwd= on the direct link)
+S=$(curl -s -X POST "$B/api/shares" -H "$J" -d '{"path":"/docs/edit.md","password":"s3cret","max_downloads":3}')
 FT=$(echo "$S" | jget "d['share']['token']")
-C=$(curl -s -o /dev/null -w "%{http_code}" "$B/s/$FT")
-check "password share page -> 401 form" 401 "$C"
 C=$(curl -s -o /dev/null -w "%{http_code}" "$B/d/$FT/edit.md")
 check "password direct w/o pwd -> 401" 401 "$C"
 C=$(curl -s -o /dev/null -w "%{http_code}" "$B/d/$FT/edit.md?pwd=wrong")
 check "password direct wrong pwd -> 401" 401 "$C"
 check "password direct ?pwd" "# two" "$(curl -s "$B/d/$FT/edit.md?pwd=s3cret")"
-C=$(curl -s -c /tmp/cj.txt -o /dev/null -w "%{http_code}" -X POST -d pwd=s3cret "$B/s/$FT")
-check "password form -> 303 + cookie" 303 "$C"
-grep -q 'd1s_' /tmp/cj.txt && check "share cookie set (HttpOnly)" ok ok || check "share cookie set (HttpOnly)" ok missing
-C=$(curl -s -b /tmp/cj.txt -o /tmp/page.html -w "%{http_code}" "$B/s/$FT")
-check "folder page with cookie" 200 "$C"
-grep -q 'edit.md' /tmp/page.html && check "folder page lists files" ok ok || check "folder page lists files" ok missing
-check "folder direct with cookie" "# two" "$(curl -s -b /tmp/cj.txt "$B/d/$FT/edit.md")"
-# (URL parsers may resolve %2E%2E as "..": either way the request must stay inside the share)
-C=$(curl -s -b /tmp/cj.txt -o /dev/null -w "%{http_code}" --path-as-is "$B/d/$FT/%2E%2E/photos/big-test.bin")
+check "password link not publicly cached" "private, max-age=0, must-revalidate" "$(curl -s -D - -o /dev/null "$B/d/$FT/edit.md?pwd=s3cret" | tr -d '\r' | grep -i '^cache-control:' | cut -d' ' -f2-)"
+C=$(curl -s -o /dev/null -w "%{http_code}" --path-as-is "$B/d/$FT/%2E%2E/photos/big-test.bin?pwd=s3cret")
 check "traversal (%2E%2E) blocked" blocked "$(case $C in 400|403|404) echo blocked;; *) echo "served:$C";; esac)"
-C=$(curl -s -b /tmp/cj.txt -o /dev/null -w "%{http_code}" --path-as-is "$B/d/$FT/notes/../../photos/big-test.bin")
-check "traversal (../) blocked" blocked "$(case $C in 400|403|404) echo blocked;; *) echo "served:$C";; esac)"
-C=$(curl -s -b /tmp/cj.txt -o /dev/null -w "%{http_code}" --path-as-is "$B/d/$FT/notes%2F..%2F..%2Fphotos%2Fbig-test.bin")
+C=$(curl -s -o /dev/null -w "%{http_code}" --path-as-is "$B/d/$FT/notes%2F..%2F..%2Fphotos%2Fbig-test.bin?pwd=s3cret")
 check "traversal (encoded slash) blocked" 400 "$C"
-C=$(curl -s -b /tmp/cj.txt -o /dev/null -w "%{http_code}" "$B/d/$FT/edit.md")
+C=$(curl -s -o /dev/null -w "%{http_code}" "$B/d/$FT/edit.md?pwd=s3cret")
 check "3rd download allowed" 200 "$C"
-C=$(curl -s -b /tmp/cj.txt -o /dev/null -w "%{http_code}" "$B/d/$FT/edit.md")
+C=$(curl -s -o /dev/null -w "%{http_code}" "$B/d/$FT/edit.md?pwd=s3cret")
 check "max downloads -> 410" 410 "$C"
+# legacy folder share rows (created before this change) stop working
+if [ -n "$DBF" ]; then
+  npx wrangler d1 execute DB --local --command "INSERT INTO shares (token,path,is_folder,created_at,downloads,views) VALUES ('LegacyFolderShare0000000','/docs',1,0,0,0)" >/dev/null 2>&1
+  C=$(curl -s -o /dev/null -w "%{http_code}" "$B/d/LegacyFolderShare0000000/edit.md")
+  check "legacy folder share -> 410" 410 "$C"
+  curl -s -o /dev/null -X DELETE "$B/api/shares/LegacyFolderShare0000000"
+fi
 # expiry
 S=$(curl -s -X POST "$B/api/shares" -H "$J" -d '{"path":"/docs/edit.md","expires_in":1}')
 ET2=$(echo "$S" | jget "d['share']['token']")
@@ -274,7 +366,6 @@ L=$(curl -s "$B/api/mounts")
 echo "$L" | grep -q 'Pl41nT3xt' && check "secret not returned by API" ok leaked || check "secret not returned by API" ok ok
 PS=$(echo "$L" | jget "[m for m in d['mounts'] if m['id']=='$MID'][0]['config']['passwordSet']")
 check "secret masked as passwordSet" True "$PS"
-DBF=$(ls .wrangler/state/v3/d1/miniflare-D1DatabaseObject/*.sqlite 2>/dev/null | head -1)
 if [ -n "$DBF" ]; then
   ENC=$(python3 -c "import sqlite3,sys; c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True); print(c.execute('select config_enc from mounts where id=?',(sys.argv[2],)).fetchone()[0])" "$DBF" "$MID")
   echo "$ENC" | grep -q 'Pl41nT3xt\|bob\|127.0.0.1' && check "config_enc has no plaintext" ok leaked || check "config_enc has no plaintext" ok ok

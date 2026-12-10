@@ -94,16 +94,40 @@ check "move WebDAV → D1" 200 "$(post move '{"from":"/mt-dav/note.md","to":"/mt
 check "WebDAV → D1 content" "# note" "$(curl -s "$B/api/download?path=%2Fmt-note.md")"
 check "moved source gone" 404 "$(code "$B/api/stat?path=%2Fmt-dav%2Fnote.md")"
 
-# shares of files on a mount
+# shares of files on a mount (direct links; folders cannot be shared)
 TK=$(curl -s -X POST "$B/api/shares" -H "$J" -d '{"path":"/mt-s3/from-d1.bin"}' | jget "d['share']['token']")
-check "share page (S3 file)" 200 "$(code "$B/s/$TK")"
-curl -s "$B/d/$TK" -o /tmp/mt.dl
+curl -s "$B/d/$TK/from-d1.bin" -o /tmp/mt.dl
 check "share direct (S3 file)" same "$(same /tmp/mt.small /tmp/mt.dl)"
 check "share direct range (S3 file)" 206 "$(code -H 'Range: bytes=100-200' "$B/d/$TK")"
-FT=$(curl -s -X POST "$B/api/shares" -H "$J" -d '{"path":"/mt-dav/from-s3"}' | jget "d['share']['token']")
-check "folder share page (WebDAV)" 200 "$(code "$B/s/$FT")"
-check "folder share direct range (WebDAV)" 206 "$(code -H 'Range: bytes=5-9' "$B/d/$FT/renamed.bin")"
-curl -s -o /dev/null -X DELETE "$B/api/shares/$TK"; curl -s -o /dev/null -X DELETE "$B/api/shares/$FT"
+DT=$(curl -s -X POST "$B/api/shares" -H "$J" -d '{"path":"/mt-dav/from-s3/renamed.bin"}' | jget "d['share']['token']")
+check "share direct range (WebDAV file)" 206 "$(code -H 'Range: bytes=5-9' "$B/d/$DT/renamed.bin")"
+check "folder share on a mount rejected" 400 "$(post shares '{"path":"/mt-dav/from-s3"}')"
+curl -s -o /dev/null -X DELETE "$B/api/shares/$TK"; curl -s -o /dev/null -X DELETE "$B/api/shares/$DT"
+
+# S3 multipart: abort and failed finish leave nothing behind (no object, no open upload)
+s3mpu() { python3 - "$S3_ENDPOINT" "$S3_KEY" "$S3_SECRET" "$S3_BUCKET" <<'PY'
+import sys, boto3
+e, k, sec, b = sys.argv[1:5]
+c = boto3.client('s3', endpoint_url=e, aws_access_key_id=k, aws_secret_access_key=sec, region_name='us-east-1')
+print(len(c.list_multipart_uploads(Bucket=b).get('Uploads', [])))
+PY
+}
+BASE_MPU=$(s3mpu)
+INIT=$(curl -s -X POST "$B/api/upload-init" -H "$J" -d '{"path":"/mt-s3/aborted.bin","size":20000000}')
+AU=$(echo "$INIT" | jget "d['id']"); PIECE=$(echo "$INIT" | jget "d['pieceSize']")
+dd if=/tmp/mt.big bs="$PIECE" skip=0 count=1 of=/tmp/mt.piece status=none
+check "S3 part upload" 200 "$(code -X POST "$B/api/upload-piece?id=$AU&seq=0" --data-binary @/tmp/mt.piece)"
+check "S3 multipart open" $((BASE_MPU+1)) "$(s3mpu)"
+check "S3 upload-abort" 200 "$(post upload-abort "{\"id\":\"$AU\"}")"
+check "S3 abort → multipart aborted" "$BASE_MPU" "$(s3mpu)"
+check "S3 abort → session gone" 404 "$(code -X POST "$B/api/upload-piece?id=$AU&seq=1" --data-binary @/tmp/mt.piece)"
+check "S3 abort → no object" 404 "$(code "$B/api/stat?path=%2Fmt-s3%2Faborted.bin")"
+INIT=$(curl -s -X POST "$B/api/upload-init" -H "$J" -d '{"path":"/mt-s3/incomplete.bin","size":20000000}')
+FU=$(echo "$INIT" | jget "d['id']")
+code -X POST "$B/api/upload-piece?id=$FU&seq=0" --data-binary @/tmp/mt.piece >/dev/null
+check "S3 finish with missing parts -> 400" 400 "$(post upload-finish "{\"id\":\"$FU\",\"size\":20000000}")"
+check "S3 failed finish → no object" 404 "$(code "$B/api/stat?path=%2Fmt-s3%2Fincomplete.bin")"
+check "S3 failed finish → multipart aborted" "$BASE_MPU" "$(s3mpu)"
 
 # direct (presigned) links
 curl -s -o /dev/null -X PUT "$B/api/mounts/$S3ID" -H "$J" -d "{\"config\":{\"endpoint\":\"$S3_ENDPOINT\",\"region\":\"us-east-1\",\"bucket\":\"$S3_BUCKET\",\"prefix\":\"base/dir\",\"accessKeyId\":\"$S3_KEY\",\"pathStyle\":true,\"directLink\":true}}"
