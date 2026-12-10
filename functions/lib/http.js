@@ -52,7 +52,10 @@ const RISKY_INLINE = /^(text\/html|application\/xhtml|image\/svg|application\/xm
 // Serve a file with full HTTP semantics.
 //   entry  : { name, size, mime, updated_at, etag? }
 //   open(start, end) → Promise<ReadableStream|Uint8Array|ArrayBuffer> (end inclusive)
-//   opts   : { disposition: 'inline'|'attachment', cache, headers, onBody(range) }
+//   opts   : { disposition: 'inline'|'attachment', cache, headers, onBody(range),
+//              maxRange: cap on bytes per 206 answer (0 = none). A shorter 206 than
+//              requested is valid HTTP; media players and our client continue
+//              with the next range. Used to bound per-request CPU for D1 files. }
 export async function serveEntry(request, entry, open, opts = {}) {
   const size = Number(entry.size) || 0;
   const etag = etagFor(entry);
@@ -96,7 +99,8 @@ export async function serveEntry(request, entry, open, opts = {}) {
   }
 
   const start = range ? range.start : 0;
-  const end = range ? range.end : size - 1;
+  let end = range ? range.end : size - 1;
+  if (range && opts.maxRange > 0 && end - start + 1 > opts.maxRange) end = start + opts.maxRange - 1;
   const len = size === 0 ? 0 : end - start + 1;
   headers.set('content-length', String(len));
   if (range) headers.set('content-range', `bytes ${start}-${end}/${size}`);

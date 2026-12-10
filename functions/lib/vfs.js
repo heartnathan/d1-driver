@@ -15,7 +15,7 @@ import { decryptJson, randomToken } from './crypto.js';
 import { S3Driver } from './drivers/s3.js';
 import { WebDavDriver } from './drivers/webdav.js';
 
-const D1_PIECE = store.PIECE_MAX;            // 4 MiB per upload request for D1
+const D1_PIECE = store.PIECE_MAX;            // 1 MiB per upload request for D1 (CPU budget, see store.js)
 const CROSS_MAX_FILES = 200;                 // cross-backend copy/move limits (per request)
 const CROSS_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 const UPLOAD_TTL_MS = 24 * 60 * 60 * 1000;
@@ -365,8 +365,7 @@ export async function uploadInit(ctx, path, size, mime) {
   size = Number(size) || 0;
   const r = await resolve(ctx, path);
   if (r.kind === 'd1') {
-    if (size > ctx.maxFileSize) throw new StoreError(`Max file size is ${store.fmtMB(ctx.maxFileSize)}`, 413);
-    const id = await store.initFile(ctx.db, path, mime, size);
+    const id = await store.beginUpload(ctx.db, path, mime, size, { maxSize: ctx.maxFileSize });
     return { id, pieceSize: D1_PIECE, mode: 'pieces', backend: 'd1' };
   }
   if (r.rel === '/') throw new StoreError('A mounted storage exists at that path', 409);
@@ -377,9 +376,10 @@ export async function uploadInit(ctx, path, size, mime) {
   const id = 'u' + randomToken(15);
   const t = Date.now();
   await ensureSchema(ctx.db);
-  const stale = await ctx.db.prepare('SELECT id FROM uploads WHERE created_at < ?').bind(t - UPLOAD_TTL_MS).all();
+  const stale = await ctx.db.prepare('SELECT * FROM uploads WHERE created_at < ? LIMIT 20').bind(t - UPLOAD_TTL_MS).all();
   const stmts = [];
   for (const s of stale.results) {
+    await abortRemote(ctx, s);
     stmts.push(ctx.db.prepare('DELETE FROM upload_parts WHERE upload_id = ?').bind(s.id));
     stmts.push(ctx.db.prepare('DELETE FROM uploads WHERE id = ?').bind(s.id));
   }
@@ -387,6 +387,36 @@ export async function uploadInit(ctx, path, size, mime) {
     .bind(id, r.mount.id, path, init.remote_id, init.piece_size, size, mime || store.guessMime(path), t));
   await ctx.db.batch(stmts);
   return { id, pieceSize: init.piece_size, mode: init.mode, backend: r.mount.type };
+}
+
+// Best effort: release the remote side of an upload session (S3 AbortMultipartUpload).
+async function abortRemote(ctx, up) {
+  try {
+    if (!up.remote_id) return;
+    const m = (await getMounts(ctx)).find((x) => x.id === up.mount_id);
+    if (!m || m.type !== 's3') return;
+    const driver = await driverFor(ctx, m);
+    const rel = up.path === m.path ? '/' : up.path.slice(m.path.length);
+    await driver.uploadAbort({ ...up, rel });
+  } catch { /* mount gone / unreachable: S3 lifecycle rules can clean up */ }
+}
+
+async function dropUploadRows(ctx, id) {
+  await ctx.db.batch([
+    ctx.db.prepare('DELETE FROM upload_parts WHERE upload_id = ?').bind(id),
+    ctx.db.prepare('DELETE FROM uploads WHERE id = ?').bind(id),
+  ]);
+}
+
+// Cancel an upload: the staged D1 node + chunks, or the mount session (+ S3 parts).
+export async function uploadAbort(ctx, id) {
+  if (/^\d+$/.test(String(id))) return store.abortUpload(ctx.db, Number(id));
+  await ensureSchema(ctx.db);
+  const up = await ctx.db.prepare('SELECT * FROM uploads WHERE id = ?').bind(String(id)).first();
+  if (!up) return false;
+  await abortRemote(ctx, up);
+  await dropUploadRows(ctx, up.id);
+  return true;
 }
 
 async function loadUpload(ctx, id) {
@@ -401,6 +431,9 @@ async function loadUpload(ctx, id) {
 // body: the request (stream for single-mode, buffered for pieces)
 export async function uploadPiece(ctx, id, seq, request) {
   if (/^\d+$/.test(String(id))) {
+    if (Number(request.headers.get('content-length')) > store.PIECE_MAX) {
+      throw new StoreError(`Piece too large (max ${store.PIECE_MAX} bytes)`, 413);
+    }
     const buf = new Uint8Array(await request.arrayBuffer());
     if (!buf.byteLength) throw new StoreError('Empty chunk', 400);
     await store.putPiece(ctx.db, Number(id), seq, buf);
@@ -430,26 +463,27 @@ export async function uploadPiece(ctx, id, seq, request) {
 export async function uploadFinish(ctx, id, size) {
   size = Number(size) || 0;
   if (/^\d+$/.test(String(id))) {
-    if (size > ctx.maxFileSize) throw new StoreError(`Max file size is ${store.fmtMB(ctx.maxFileSize)}`, 413);
-    return store.finishFile(ctx.db, Number(id), size);
+    return (await store.finishUpload(ctx.db, Number(id), size)).size;
   }
   const { up, r } = await loadUpload(ctx, id);
   const parts = (await ctx.db.prepare('SELECT part_no, etag, size FROM upload_parts WHERE upload_id = ? ORDER BY part_no')
     .bind(up.id).all()).results;
   const got = parts.reduce((a, p) => a + p.size, 0);
-  const cleanup = () => ctx.db.batch([
-    ctx.db.prepare('DELETE FROM upload_parts WHERE upload_id = ?').bind(up.id),
-    ctx.db.prepare('DELETE FROM uploads WHERE id = ?').bind(up.id),
-  ]);
-  if (got !== size || size !== up.size) {
-    throw new StoreError(`Size mismatch: sent ${got} bytes, expected ${size}`, 400);
+  try {
+    if (got !== size || size !== up.size) {
+      throw new StoreError(`Upload incomplete: server has ${got} of ${up.size} bytes`, 400);
+    }
+    if (r.mount.type === 'webdav') {
+      if (size === 0 && !parts.length) await r.driver.write(up.rel, new Uint8Array(0), 0, up.mime);
+    } else {
+      parts.forEach((p, i) => { if (p.part_no !== i) throw new StoreError(`Missing part ${i}`, 400); });
+      await r.driver.uploadComplete(up, parts);
+    }
+  } catch (e) {
+    // A verification failure is final: release the S3 parts and the session.
+    if (e instanceof StoreError && e.status < 500) { await abortRemote(ctx, up); await dropUploadRows(ctx, up.id); }
+    throw e;
   }
-  if (r.mount.type === 'webdav') {
-    if (size === 0 && !parts.length) await r.driver.write(up.rel, new Uint8Array(0), 0, up.mime);
-  } else {
-    parts.forEach((p, i) => { if (p.part_no !== i) throw new StoreError(`Missing part ${i}`, 400); });
-    await r.driver.uploadComplete(up, parts);
-  }
-  await cleanup();
+  await dropUploadRows(ctx, up.id);
   return size;
 }

@@ -4,14 +4,57 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 export const CHUNK_SIZE = 512 * 1024; // 512 KiB per D1 row — safely under limits
-const INSERT_BATCH = 8;               // chunks per db.batch() (8 × 512KiB = 4MiB)
+const INSERT_BATCH = 4;               // chunks per db.batch() (4 × 512KiB = 2MiB)
 const PARAM_BATCH = 80;               // max bound params per statement (D1 limit: 100)
-const READ_PAGE = 4;                  // chunk rows per SELECT when reading (4 × 512KiB = 2MiB)
+const READ_PAGE = 2;                  // chunk rows per SELECT when reading (2 × 512KiB = 1MiB)
 
-// One HTTP upload piece = up to 8 chunks. Chunk seq = pieceSeq * CHUNKS_PER_PIECE + i,
-// so pieces can be uploaded in parallel / out of order without seq collisions.
-export const CHUNKS_PER_PIECE = 8;
-export const PIECE_MAX = CHUNKS_PER_PIECE * CHUNK_SIZE; // 4 MiB
+// CPU budget: the D1 binding talks JSON to D1. A Uint8Array parameter is turned
+// into a JS array of numbers (one element per byte) and BLOB results come back
+// the same way, which costs ~25-75 ms CPU per MiB — far above the Workers Free
+// plan's 10 ms/request limit and the cause of intermittent HTTP 503
+// ("Worker exceeded CPU time limit", Cloudflare error 1102) on uploads and
+// truncated downloads. So BLOBs cross the binding as hex text instead:
+// writes bind a hex string and store unhex(?), reads SELECT hex(data).
+
+// One HTTP upload piece = up to CHUNKS_PER_PIECE chunks. Chunk seq = pieceSeq *
+// CHUNKS_PER_PIECE + i, so pieces can be uploaded in parallel / out of order.
+export const CHUNKS_PER_PIECE = 2;
+export const PIECE_MAX = CHUNKS_PER_PIECE * CHUNK_SIZE; // 1 MiB per upload request
+
+// ── hex transport helpers ──────────────────────────────────────────────────
+const HEX_PAIRS = (() => {               // byte → two ASCII hex chars as one little-endian u16
+  const t = new Uint16Array(256);
+  const c = '0123456789abcdef';
+  for (let i = 0; i < 256; i++) t[i] = c.charCodeAt(i >> 4) | (c.charCodeAt(i & 15) << 8);
+  return t;
+})();
+const LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+const HEX_VAL = (() => {
+  const t = new Uint8Array(256).fill(255);
+  for (let i = 0; i < 16; i++) { t['0123456789abcdef'.charCodeAt(i)] = i; t['0123456789ABCDEF'.charCodeAt(i)] = i; }
+  return t;
+})();
+const asciiDec = new TextDecoder();
+const utf8enc = new TextEncoder();
+
+export function toHex(bytes) {
+  if (typeof bytes.toHex === 'function') return bytes.toHex();      // native (newer V8)
+  const out = new Uint16Array(bytes.length);
+  for (let i = 0; i < bytes.length; i++) out[i] = HEX_PAIRS[bytes[i]];
+  const u8 = new Uint8Array(out.buffer);
+  if (!LITTLE_ENDIAN) for (let i = 0; i < u8.length; i += 2) { const x = u8[i]; u8[i] = u8[i + 1]; u8[i + 1] = x; }
+  return asciiDec.decode(u8);
+}
+
+export function fromHex(str) {
+  if (typeof str !== 'string') return new Uint8Array(str || []);    // tolerate a raw BLOB
+  if (typeof Uint8Array.fromHex === 'function') return Uint8Array.fromHex(str);
+  const a = new Uint8Array(str.length);
+  utf8enc.encodeInto(str, a);
+  const out = new Uint8Array(a.length >> 1);
+  for (let i = 0, j = 0; i < out.length; i++, j += 2) out[i] = (HEX_VAL[a[j]] << 4) | HEX_VAL[a[j + 1]];
+  return out;
+}
 
 // Default max file size for D1-stored files (override with env MAX_FILE_MB).
 // Downloads stream chunk by chunk now, but uploads/D1 storage still argue for
@@ -28,8 +71,11 @@ export const fmtMB = (bytes) => `${Math.round(bytes / 1024 / 1024)} MB`;
 
 // Rows being written by writeFile/copy live under this (never-listed) parent
 // until they are swapped into place atomically.
+// Chunked uploads stage under STAGE_UP (target path kept in `name`) until upload-finish.
 const STAGE = '/.__stage__';
-const STAGE_TTL_MS = 60 * 60 * 1000;
+const STAGE_UP = STAGE + '/up-';
+const STAGE_TTL_MS = 60 * 60 * 1000;     // since the last write to the staged node
+export const isStagePath = (p) => p === STAGE || String(p).startsWith(STAGE + '/');
 const rand = () => Math.random().toString(36).slice(2, 10);
 
 export class StoreError extends Error {
@@ -81,6 +127,7 @@ export function assertChildPath(path) {
   path = normPath(path);
   if (path === '/') throw new StoreError('Reserved path', 400);
   if (path.length > 1024) throw new StoreError('Path too long', 400);
+  if (isStagePath(path)) throw new StoreError('Reserved path', 400);
   assertName(baseName(path));
   return path;
 }
@@ -96,6 +143,7 @@ export async function getNode(db, path) {
     return { id: 0, path: '/', parent_path: '', name: '', is_folder: 1,
              size: 0, mime: '', created_at: 0, updated_at: 0 };
   }
+  if (isStagePath(path)) return null;      // staging area is never visible
   return await db.prepare('SELECT * FROM nodes WHERE path = ?').bind(path).first();
 }
 
@@ -118,8 +166,8 @@ export async function listAllFolders(db) {
 
 export async function getUsage(db) {
   const f = await db.prepare(
-    "SELECT COUNT(*) AS files, COALESCE(SUM(size),0) AS bytes FROM nodes WHERE is_folder = 0"
-  ).first();
+    "SELECT COUNT(*) AS files, COALESCE(SUM(size),0) AS bytes FROM nodes WHERE is_folder = 0 AND parent_path != ?"
+  ).bind(STAGE).first();
   const d = await db.prepare(
     "SELECT COUNT(*) AS folders FROM nodes WHERE is_folder = 1"
   ).first();
@@ -174,8 +222,8 @@ async function insertChunks(db, nodeId, bytes) {
   const total = Math.ceil(bytes.byteLength / CHUNK_SIZE) || 0;
   let batch = [];
   for (let seq = 0; seq < total; seq++) {
-    batch.push(db.prepare('INSERT INTO chunks (node_id, seq, data) VALUES (?, ?, ?)')
-      .bind(nodeId, seq, bytes.slice(seq * CHUNK_SIZE, (seq + 1) * CHUNK_SIZE)));
+    batch.push(db.prepare('INSERT INTO chunks (node_id, seq, data) VALUES (?, ?, unhex(?))')
+      .bind(nodeId, seq, toHex(bytes.subarray(seq * CHUNK_SIZE, (seq + 1) * CHUNK_SIZE))));
     if (batch.length >= INSERT_BATCH) { await db.batch(batch); batch = []; }
   }
   if (batch.length) await db.batch(batch);
@@ -185,53 +233,111 @@ async function dropChunks(db, nodeId) {
   await db.prepare('DELETE FROM chunks WHERE node_id = ?').bind(nodeId).run();
 }
 
-// Create a fresh file node; silently replaces an existing file at the same path.
-// Returns the new node id. Does NOT write payload (used by chunked upload init).
-export async function initFile(db, path, mime, sizeHint = 0) {
+// Remove staged rows (writeFile / chunked uploads) not touched for STAGE_TTL_MS.
+export async function gcStage(db, t = now()) {
+  await db.batch([
+    db.prepare('DELETE FROM chunks WHERE node_id IN (SELECT id FROM nodes WHERE parent_path = ? AND updated_at < ?)')
+      .bind(STAGE, t - STAGE_TTL_MS),
+    db.prepare('DELETE FROM nodes WHERE parent_path = ? AND updated_at < ?').bind(STAGE, t - STAGE_TTL_MS),
+  ]);
+}
+
+// ── Chunked upload (web UI) ─────────────────────────────────────────────────
+// begin → piece × N (parallel, any order) → finish | abort.
+// The upload is written to a hidden staged node; an existing file at the
+// target stays untouched (and readable) until finishUpload verifies the byte
+// count and swaps the new node in, in one transaction.
+export async function beginUpload(db, path, mime, size, { maxSize = MAX_FILE_SIZE } = {}) {
   path = assertChildPath(path);
+  size = Number(size);
+  if (!Number.isSafeInteger(size) || size < 0) throw new StoreError('Bad size', 400);
+  if (size > maxSize) throw new StoreError(`Max file size is ${fmtMB(maxSize)}`, 413);
   await mustBeFolder(db, parentOf(path));
   const prev = await getNode(db, path);
   if (prev && prev.is_folder) throw new StoreError('A folder exists at that path', 409);
-  if (prev) { await dropChunks(db, prev.id); await deleteRow(db, prev.id); }
   const t = now();
+  await gcStage(db, t);
   const r = await db.prepare(
     'INSERT INTO nodes (path, parent_path, name, is_folder, size, mime, created_at, updated_at) ' +
     'VALUES (?, ?, ?, 0, ?, ?, ?, ?) RETURNING id'
-  ).bind(path, normPath(parentOf(path)), baseName(path), sizeHint, mime || guessMime(path), t, t)
-   .first();
+  ).bind(`${STAGE_UP}${t}-${rand()}`, STAGE, path, size, mime || guessMime(path), t, t).first();
   return r.id;
 }
 
-// Store one upload piece (<= 4 MiB). It is split into 512 KiB rows because a
-// single D1 row/BLOB cannot exceed ~2 MB.
+async function stagedUpload(db, id) {
+  const n = await db.prepare('SELECT * FROM nodes WHERE id = ?').bind(id).first();
+  if (!n || n.is_folder || !String(n.path).startsWith(STAGE_UP)) {
+    throw new StoreError('Upload session not found (expired or aborted) — please upload again', 404);
+  }
+  return n;
+}
+
+// Store one upload piece (<= PIECE_MAX). It is split into 512 KiB rows because a
+// single D1 row/BLOB cannot exceed ~2 MB. Re-sending a piece replaces it.
 export async function putPiece(db, id, pieceSeq, bytes) {
   if (bytes.byteLength > PIECE_MAX) {
     throw new StoreError(`Piece too large (max ${PIECE_MAX} bytes)`, 413);
   }
   if (!Number.isInteger(pieceSeq) || pieceSeq < 0) throw new StoreError('Bad seq', 400);
-  const n = await db.prepare('SELECT is_folder FROM nodes WHERE id = ?').bind(id).first();
-  if (!n || n.is_folder) throw new StoreError('Upload target not found', 404);
+  const n = await stagedUpload(db, id);
+  if (bytes.byteLength > n.size || pieceSeq * CHUNKS_PER_PIECE > 1e6) {
+    throw new StoreError('Piece outside the declared file size', 400);
+  }
   const stmts = [];
   for (let i = 0; i * CHUNK_SIZE < bytes.byteLength; i++) {
     stmts.push(
-      db.prepare('INSERT OR REPLACE INTO chunks (node_id, seq, data) VALUES (?, ?, ?)')
+      db.prepare('INSERT OR REPLACE INTO chunks (node_id, seq, data) VALUES (?, ?, unhex(?))')
         .bind(id, pieceSeq * CHUNKS_PER_PIECE + i,
-              bytes.slice(i * CHUNK_SIZE, Math.min((i + 1) * CHUNK_SIZE, bytes.byteLength))));
+              toHex(bytes.subarray(i * CHUNK_SIZE, Math.min((i + 1) * CHUNK_SIZE, bytes.byteLength)))));
   }
-  if (stmts.length) await db.batch(stmts);
+  stmts.push(db.prepare('UPDATE nodes SET updated_at = ? WHERE id = ?').bind(now(), id));
+  await db.batch(stmts);
 }
 
-// Finalize a chunked upload: verify received bytes and set final size.
-export async function finishFile(db, id, expectedSize) {
-  const agg = await db.prepare(
-    'SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(data)),0) AS bytes FROM chunks WHERE node_id = ?'
-  ).bind(id).first();
-  if (agg.bytes !== expectedSize) {
-    throw new StoreError(`Size mismatch: sent ${agg.bytes} bytes, expected ${expectedSize}`, 400);
+// Drop a staged upload and its chunks. Idempotent.
+export async function abortUpload(db, id) {
+  const n = await db.prepare('SELECT id, path FROM nodes WHERE id = ?').bind(id).first();
+  if (!n || !String(n.path).startsWith(STAGE_UP)) return false;
+  await db.batch([
+    db.prepare('DELETE FROM chunks WHERE node_id = ?').bind(id),
+    db.prepare('DELETE FROM nodes WHERE id = ?').bind(id),
+  ]);
+  return true;
+}
+
+// Verify the received bytes, then atomically replace/create the target file.
+// A verification failure discards the staged upload (nothing becomes visible).
+export async function finishUpload(db, id, expectedSize) {
+  const n = await stagedUpload(db, id);
+  expectedSize = Number(expectedSize);
+  try {
+    if (expectedSize !== n.size) throw new StoreError(`Size mismatch: declared ${n.size} bytes, finishing with ${expectedSize}`, 400);
+    const agg = await db.prepare(
+      'SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(data)),0) AS bytes FROM chunks WHERE node_id = ?'
+    ).bind(id).first();
+    if (agg.bytes !== expectedSize) {
+      throw new StoreError(`Upload incomplete: server has ${agg.bytes} of ${expectedSize} bytes`, 400);
+    }
+    const target = assertChildPath(n.name);
+    await mustBeFolder(db, parentOf(target));
+    const prev = await getNode(db, target);
+    if (prev && prev.is_folder) throw new StoreError('A folder exists at that path', 409);
+    const t = now();
+    const stmts = [];
+    if (prev) {
+      stmts.push(db.prepare('DELETE FROM chunks WHERE node_id = ?').bind(prev.id));
+      stmts.push(db.prepare('DELETE FROM nodes WHERE id = ?').bind(prev.id));
+    }
+    stmts.push(db.prepare(
+      'UPDATE nodes SET path = ?, parent_path = ?, name = ?, size = ?, created_at = ?, updated_at = ? WHERE id = ? AND path = ?'
+    ).bind(target, normPath(parentOf(target)), baseName(target), expectedSize,
+           (prev && prev.created_at) || n.created_at, t, id, n.path));
+    await db.batch(stmts);
+    return { path: target, size: expectedSize, updated_at: t };
+  } catch (e) {
+    if (e instanceof StoreError) { try { await abortUpload(db, id); } catch { /* best effort */ } }
+    throw e;
   }
-  await db.prepare('UPDATE nodes SET size = ?, updated_at = ? WHERE id = ?')
-    .bind(expectedSize, now(), id).run();
-  return agg.bytes;
 }
 
 // Whole-file write from a buffer or a ReadableStream.
@@ -249,12 +355,7 @@ export async function writeFile(db, path, body, mime, { maxSize = MAX_FILE_SIZE 
   if (prev && prev.is_folder) throw new StoreError('A folder exists at that path', 409);
 
   const t = now();
-  // Opportunistic cleanup of abandoned staging rows.
-  await db.batch([
-    db.prepare('DELETE FROM chunks WHERE node_id IN (SELECT id FROM nodes WHERE parent_path = ? AND updated_at < ?)')
-      .bind(STAGE, t - STAGE_TTL_MS),
-    db.prepare('DELETE FROM nodes WHERE parent_path = ? AND updated_at < ?').bind(STAGE, t - STAGE_TTL_MS),
-  ]);
+  await gcStage(db, t);   // opportunistic cleanup of abandoned staging rows
 
   const stagePath = `${STAGE}/${t}-${rand()}`;
   const r = await db.prepare(
@@ -298,8 +399,8 @@ async function insertStream(db, nodeId, stream, maxSize) {
   let fill = 0, seq = 0, total = 0;
   let batch = [];
   const flushRow = () => {
-    batch.push(db.prepare('INSERT INTO chunks (node_id, seq, data) VALUES (?, ?, ?)')
-      .bind(nodeId, seq++, buf.slice(0, fill)));
+    batch.push(db.prepare('INSERT INTO chunks (node_id, seq, data) VALUES (?, ?, unhex(?))')
+      .bind(nodeId, seq++, toHex(buf.subarray(0, fill))));
     fill = 0;
   };
   while (true) {
@@ -339,10 +440,10 @@ export async function readFile(db, path) {
   let offset = 0;
   while (true) {
     const page = await db.prepare(
-      'SELECT data FROM chunks WHERE node_id = ? ORDER BY seq LIMIT ? OFFSET ?'
+      'SELECT hex(data) AS h FROM chunks WHERE node_id = ? ORDER BY seq LIMIT ? OFFSET ?'
     ).bind(node.id, READ_PAGE, offset).all();
     for (const row of page.results) {
-      const part = new Uint8Array(row.data);
+      const part = fromHex(row.h);
       if (o + part.length > out.length) {           // size metadata off: grow
         const bigger = new Uint8Array(o + part.length);
         bigger.set(out.subarray(0, o));
@@ -402,12 +503,12 @@ export async function openRange(db, node, start, end) {
     async pull(ctrl) {
       if (pos > end) { ctrl.close(); return; }
       const page = await db.prepare(
-        'SELECT seq, data FROM chunks WHERE node_id = ? AND seq >= ? ORDER BY seq LIMIT ?'
+        'SELECT seq, hex(data) AS h FROM chunks WHERE node_id = ? AND seq >= ? ORDER BY seq LIMIT ?'
       ).bind(node.id, nextSeq, READ_PAGE).all();
       if (!page.results.length) { ctrl.error(new StoreError('File data missing', 500)); return; }
       for (const row of page.results) {
         const exp = layout.map[i];
-        const data = new Uint8Array(row.data);
+        const data = fromHex(row.h);
         if (!exp || exp.seq !== row.seq || exp.len !== data.byteLength) {
           ctrl.error(new StoreError('File changed while reading', 409));
           return;

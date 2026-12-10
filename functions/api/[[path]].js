@@ -12,7 +12,8 @@
 //   POST   /api/mkdir     {path}
 //   POST   /api/upload-init  {path,size,mime}→ {id, pieceSize, mode}
 //   POST   /api/upload-piece?id=&seq= (binary body)
-//   POST   /api/upload-finish{id,size}
+//   POST   /api/upload-finish{id,size}      → swaps the staged upload into place
+//   POST   /api/upload-abort {id}           → discards a staged upload (idempotent)
 //   POST   /api/delete    {path}
 //   POST   /api/move      {from,to}
 //   POST   /api/copy      {from,to}
@@ -28,12 +29,16 @@ import { serveEntry, readAll } from '../lib/http.js';
 import { appSecret } from '../lib/crypto.js';
 
 const MAX_EDIT_SIZE = 5 * 1024 * 1024;
+const D1_RANGE_WINDOW = 4 * store.CHUNK_SIZE;   // 2 MiB per 206 answer (CPU budget, see store.js)
 
-const json = (data, status = 200) =>
+const json = (data, status = 200, extra = {}) =>
   new Response(JSON.stringify(data), {
     status,
-    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...extra },
   });
+
+// D1 / platform errors that are worth retrying (the client retries 5xx).
+const TRANSIENT = /overloaded|network connection lost|connection (reset|closed)|internal error|timed? ?out|timeout|object to be reset|reset because|try again|SQLITE_BUSY|database is locked|too many requests|D1_RESET|exceeded.*(cpu|memory)/i;
 
 async function readJson(request) {
   try { return await request.json(); } catch { return {}; }
@@ -105,7 +110,8 @@ export async function onRequest({ request, env }) {
         const direct = await vfs.directUrl(ctx, path, entry, { disposition });
         if (direct) return new Response(null, { status: 302, headers: { location: direct, 'cache-control': 'no-store' } });
       }
-      return await serveEntry(request, entry, (s, e) => vfs.openRead(ctx, path, entry, s, e), { disposition });
+      return await serveEntry(request, entry, (s, e) => vfs.openRead(ctx, path, entry, s, e),
+        { disposition, maxRange: entry.backend === 'd1' ? D1_RANGE_WINDOW : 0 });
     }
 
     // ── Writes ───────────────────────────────────────────────────────────
@@ -164,6 +170,13 @@ export async function onRequest({ request, env }) {
       return json({ ok: true, size: bytes });
     }
 
+    if (method === 'POST' && route === '/upload-abort') {
+      const body = await readJson(request);
+      const id = String(body.id ?? '');
+      if (!/^(\d+|u[A-Za-z0-9_-]+)$/.test(id)) return json({ error: 'Bad id' }, 400);
+      return json({ ok: true, aborted: await vfs.uploadAbort(ctx, id) });
+    }
+
     if (method === 'POST' && route === '/delete') {
       const body = await readJson(request);
       await vfs.remove(ctx, body.path);
@@ -209,6 +222,8 @@ export async function onRequest({ request, env }) {
   } catch (err) {
     if (err instanceof store.StoreError) return json({ error: err.message }, err.status);
     console.error('API error:', err && err.stack || err);
-    return json({ error: err.message || 'Internal error' }, 500);
+    const msg = (err && err.message) || 'Internal error';
+    if (TRANSIENT.test(msg)) return json({ error: `Temporary storage error, please retry (${msg})`, retryable: true }, 503, { 'retry-after': '1' });
+    return json({ error: msg }, 500);
   }
 }
