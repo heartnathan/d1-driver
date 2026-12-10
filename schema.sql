@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS chunks (
 -- ── Added by share/edit/mount features. The app also creates these lazily on
 -- first use (functions/lib/schema.js), so applying this file is optional.
 
--- Public share links (/s/<token> preview page, /d/<token> direct link).
+-- Public share links (/d/<token>/<name> direct link to a file).
 CREATE TABLE IF NOT EXISTS shares (
   token         TEXT    PRIMARY KEY,
   path          TEXT    NOT NULL,

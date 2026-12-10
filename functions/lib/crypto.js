@@ -71,13 +71,6 @@ export async function decryptJson(env, configEnc, iv) {
   return JSON.parse(dec.decode(pt));
 }
 
-// ── Share cookies (HMAC; key = HKDF(APP_SECRET) or, as a fallback, AUTH_PASSWORD) ──
-export async function cookieKey(env) {
-  const secret = appSecret(env) || (env && env.AUTH_PASSWORD ? 'auth:' + env.AUTH_PASSWORD : null);
-  if (!secret) return null;
-  return hkdfBytes(secret, 'share-cookie-v1');
-}
-
 // ── Share passwords (PBKDF2-SHA256; iterations kept modest for Workers CPU limits) ──
 const PBKDF2_ITER = 20000;
 export async function hashPassword(pw, saltB64) {
